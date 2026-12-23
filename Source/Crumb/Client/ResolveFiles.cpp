@@ -12,6 +12,7 @@
 #include <Core/IO/Path.hpp>
 #include <Core/Process.hpp>
 #include <Crumb/Client/Connection.hpp>
+#include <Crumb/Client/ExpandCommand.hpp>
 #include <Crumb/Client/RevertFiles.hpp>
 #include <Crumb/Client/Shelves.hpp>
 #include <Crumb/Client/SyncFiles.hpp>
@@ -399,81 +400,12 @@ EResolveType GetResolveType(EResolveMethod method, size_t conflicts)
 
 Result<Array<String>> ExpandMergeToolCommand(StringView command, StringView base, StringView theirs, StringView yours, StringView out)
 {
-	Array<String> words;
-	String word;
-	bool in_word = false;
-	bool quoted = false;
+	const CommandPlaceholder placeholders[] = {{"{Base}", base}, {"{Theirs}", theirs}, {"{Yours}", yours}, {"{Out}", out}};
+	Result<Array<String>> words = ExpandCommand(command, placeholders);
 
-	for (size_t index = 0; index < command.Size(); ++index)
+	if (!words)
 	{
-		const char character = command[index];
-
-		if (character == '"')
-		{
-			quoted = !quoted;
-			in_word = true;
-			continue;
-		}
-
-		if (!quoted && (character == ' ' || character == '\t'))
-		{
-			if (in_word)
-			{
-				words.PushBack(std::move(word));
-				word = String();
-				in_word = false;
-			}
-
-			continue;
-		}
-
-		if (character == '{')
-		{
-			const StringView rest = command.Substring(index);
-
-			const struct
-			{
-				StringView Name;
-				StringView Value;
-			} placeholders[] = {{"{Base}", base}, {"{Theirs}", theirs}, {"{Yours}", yours}, {"{Out}", out}};
-
-			bool replaced = false;
-
-			for (const auto& placeholder : placeholders)
-			{
-				if (rest.StartsWith(placeholder.Name))
-				{
-					word.Append(placeholder.Value);
-					index += placeholder.Name.Size() - 1;
-					replaced = true;
-					break;
-				}
-			}
-
-			if (replaced)
-			{
-				in_word = true;
-				continue;
-			}
-		}
-
-		word.Append(character);
-		in_word = true;
-	}
-
-	if (quoted)
-	{
-		return CR_MAKE_ERROR("The merge tool command '{}' has an unclosed quote", command);
-	}
-
-	if (in_word)
-	{
-		words.PushBack(std::move(word));
-	}
-
-	if (words.IsEmpty())
-	{
-		return CR_MAKE_ERROR("The merge tool command is empty");
+		return CR_MAKE_ERROR("The merge tool's command is refused: {}", words.error().Message());
 	}
 
 	return words;

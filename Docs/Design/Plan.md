@@ -62,6 +62,12 @@ A real project moved onto a Crumb server and worked on daily, and then whatever 
 
 **Exit:** Against a server started with `crumbd serve` on loopback, and using only the GUI: connect with a token, create a depot, create a workspace, add a folder of files, submit it, see the change in History, open a second workspace and sync it, and find the two folders identical. The window stays responsive during the submit and the sync.
 
+## Alongside: Pancakes
+
+Stacks, pancakes and the client that builds them, as [Pancakes](Pancakes.md) describes. It can be built once step 3 passes.
+
+**Exit:** Against a server started with `crumbd serve` on loopback, and using only `crumb`: create a stack, publish a change, install it into a folder, publish a later change, and update the folder to it while the installed program is still closing. A file the program wrote into its folder is still there. Withdrawing the later pancake brings the folder back to the first.
+
 ## Open questions
 
 These are decided provisionally in the docs so the design is whole. Each is the user's to confirm or change before the step that builds on it.

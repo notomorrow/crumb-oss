@@ -103,6 +103,8 @@ The server's metadata is one SQLite database in WAL mode, `Meta/Crumb.db`. Each 
 | `ShelvedFiles` | `PendingChangeId`, stream path | Action, base change, type, content id, move source. |
 | `SubmitPlans`, `SubmitPlanFiles` | submit key | A begun submit's description, files and chunk lists, kept until it commits or goes stale. |
 | `TypeMap`, `Permissions` | order | Pattern rows. |
+| `Stacks` | `StackId` | Name, stream, when it was created. |
+| `Pancakes` | `StackId`, number | Version (unique with stack), change, user, time, notes, whether it is withdrawn. |
 
 `Revisions` has an index on file and change descending, which answers "state at change N" and "head". `Opened` is keyed by path rather than `FileId` because an added file has no row in `Files` until it is submitted.
 

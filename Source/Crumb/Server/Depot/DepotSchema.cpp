@@ -217,6 +217,27 @@ constexpr StringView kSchemaSteps[] = {
 	"ALTER TABLE Locks ADD COLUMN Time INTEGER NOT NULL DEFAULT 0;"
 	"ALTER TABLE PendingChanges ADD COLUMN CreateKey TEXT;"
 	"CREATE UNIQUE INDEX PendingChangesByCreateKey ON PendingChanges (CreateKey) WHERE CreateKey IS NOT NULL;",
+
+	"CREATE TABLE Stacks ("
+	"Id INTEGER PRIMARY KEY, "
+	"Name TEXT NOT NULL, "
+	"FoldedName TEXT NOT NULL UNIQUE, "
+	"Stream INTEGER NOT NULL REFERENCES Streams (Id), "
+	"User INTEGER NOT NULL REFERENCES Users (Id), "
+	"CreatedTime INTEGER NOT NULL);"
+
+	"CREATE TABLE Pancakes ("
+	"Stack INTEGER NOT NULL REFERENCES Stacks (Id), "
+	"Number INTEGER NOT NULL, "
+	"Version TEXT NOT NULL, "
+	"FoldedVersion TEXT NOT NULL, "
+	"Change INTEGER NOT NULL, "
+	"User INTEGER NOT NULL REFERENCES Users (Id), "
+	"Time INTEGER NOT NULL, "
+	"Notes TEXT NOT NULL, "
+	"Withdrawn INTEGER NOT NULL DEFAULT 0, "
+	"PRIMARY KEY (Stack, Number), "
+	"UNIQUE (Stack, FoldedVersion)) WITHOUT ROWID;",
 };
 
 } // namespace

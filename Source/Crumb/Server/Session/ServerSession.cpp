@@ -73,6 +73,18 @@ RequestRoute FindRoute(EMessageType type)
 		return {&HandleListStreams, ERequestNeeds::Login};
 	case EMessageType::CloseStream:
 		return {&HandleCloseStream, ERequestNeeds::Login};
+	case EMessageType::CreateStack:
+		return {&HandleCreateStack, ERequestNeeds::Login};
+	case EMessageType::ListStacks:
+		return {&HandleListStacks, ERequestNeeds::Login};
+	case EMessageType::PublishPancake:
+		return {&HandlePublishPancake, ERequestNeeds::Login};
+	case EMessageType::ListPancakes:
+		return {&HandleListPancakes, ERequestNeeds::Login};
+	case EMessageType::GetPancake:
+		return {&HandleGetPancake, ERequestNeeds::Login};
+	case EMessageType::WithdrawPancake:
+		return {&HandleWithdrawPancake, ERequestNeeds::Login};
 	case EMessageType::OpenFiles:
 		return {&HandleOpenFiles, ERequestNeeds::Workspace};
 	case EMessageType::MoveFiles:

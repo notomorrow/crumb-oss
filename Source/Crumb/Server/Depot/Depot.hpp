@@ -28,6 +28,7 @@
 #include <Crumb/Server/Depot/DepotFileFilter.hpp>
 #include <Crumb/Server/Depot/DepotLock.hpp>
 #include <Crumb/Server/Depot/DepotOpenedFile.hpp>
+#include <Crumb/Server/Depot/DepotPancake.hpp>
 #include <Crumb/Server/Depot/DepotPendingChange.hpp>
 #include <Crumb/Server/Depot/DepotRevision.hpp>
 #include <Crumb/Server/Depot/DepotShelf.hpp>
@@ -157,6 +158,32 @@ public:
 		StringView description);
 
 	DepotResult<DepotStream> CloseStream(StringView root);
+
+	// ----------------------------------
+	// Stacks and pancakes
+	// ----------------------------------
+
+	DepotResult<DepotStack> CreateStack(UserId user, StringView name, StringView stream_root);
+	DepotResult<DepotStack> FindStack(StringView name);
+	DepotResult<Array<DepotStack>> ListStacks();
+
+	DepotResult<DepotPublishedPancake> PublishPancake(
+		UserId user,
+		StackId stack,
+		StringView version,
+		ChangeId change,
+		StringView notes);
+
+	DepotResult<DepotPancake> GetPancake(StackId stack, StringView version);
+	DepotResult<DepotPancake> GetTopPancake(StackId stack);
+
+	DepotResult<Array<DepotPancake>> ListPancakes(
+		StackId stack,
+		uint32 max_pancakes,
+		Optional<uint32> before = {},
+		bool include_withdrawn = false);
+
+	DepotResult<DepotPancake> SetPancakeWithdrawn(StackId stack, StringView version, bool withdrawn);
 
 	// ----------------------------------
 	// Workspaces

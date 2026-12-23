@@ -56,6 +56,14 @@ DepotResult<> HandleCreateStream(ServerSession& session, const Frame& request);
 DepotResult<> HandleListStreams(ServerSession& session, const Frame& request);
 DepotResult<> HandleCloseStream(ServerSession& session, const Frame& request);
 
+// Pancakes (PancakeHandlers.cpp).
+DepotResult<> HandleCreateStack(ServerSession& session, const Frame& request);
+DepotResult<> HandleListStacks(ServerSession& session, const Frame& request);
+DepotResult<> HandlePublishPancake(ServerSession& session, const Frame& request);
+DepotResult<> HandleListPancakes(ServerSession& session, const Frame& request);
+DepotResult<> HandleGetPancake(ServerSession& session, const Frame& request);
+DepotResult<> HandleWithdrawPancake(ServerSession& session, const Frame& request);
+
 // Opening (OpeningHandlers.cpp), workspace.
 DepotResult<> HandleOpenFiles(ServerSession& session, const Frame& request);
 DepotResult<> HandleMoveFiles(ServerSession& session, const Frame& request);

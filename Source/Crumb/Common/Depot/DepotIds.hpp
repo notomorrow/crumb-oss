@@ -21,6 +21,7 @@ enum class StreamId : uint64;
 enum class DepotId : uint64;
 enum class WorkspaceId : uint64;
 enum class UserId : uint64;
+enum class StackId : uint64;
 
 inline constexpr char kPendingChangePrefix = 'p';
 
@@ -31,7 +32,8 @@ concept IsDepotId = std::same_as<T, ChangeId> ||
                     std::same_as<T, StreamId> ||
                     std::same_as<T, DepotId> ||
                     std::same_as<T, WorkspaceId> ||
-                    std::same_as<T, UserId>;
+                    std::same_as<T, UserId> ||
+                    std::same_as<T, StackId>;
 
 } // namespace CR
 

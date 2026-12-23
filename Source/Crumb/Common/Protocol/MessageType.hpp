@@ -73,7 +73,14 @@ CR_DECLARE_ENUM_TYPED(
 	SetPermissions = 0x0A01,
 	SetTypeMap = 0x0A02,
 	GetServerInfo = 0x0A03,
-	CreateDepot = 0x0A04);
+	CreateDepot = 0x0A04,
+
+	CreateStack = 0x0B00,
+	ListStacks = 0x0B01,
+	PublishPancake = 0x0B02,
+	ListPancakes = 0x0B03,
+	GetPancake = 0x0B04,
+	WithdrawPancake = 0x0B05);
 
 constexpr bool IsKnownMessageType(EMessageType type)
 {

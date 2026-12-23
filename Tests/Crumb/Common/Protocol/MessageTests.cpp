@@ -357,7 +357,7 @@ TEST_CASE("Protocol versions agree on the newest both speak, or name the side to
 TEST_CASE("Every message type has a name and sits in its group's range")
 {
 	const Enum<EMessageType>& types = GetEnum<EMessageType>();
-	CHECK(types.Count() == 51);
+	CHECK(types.Count() == 57);
 	CHECK(IsKnownMessageType(EMessageType::Hello));
 	CHECK(IsKnownMessageType(EMessageType::GetServerInfo));
 	CHECK_FALSE(IsKnownMessageType(EMessageType::None));

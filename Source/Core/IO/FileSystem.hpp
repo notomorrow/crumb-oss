@@ -22,6 +22,19 @@ struct FileEntry
 	int64 WriteTime = 0;
 };
 
+enum class EFolderEntry : uint8
+{
+	File,
+	Folder,
+	Link,
+};
+
+struct FolderEntry
+{
+	String Name;
+	EFolderEntry Kind = EFolderEntry::File;
+};
+
 struct ListedFile
 {
 	String Path;
@@ -33,15 +46,21 @@ bool FileExists(StringView path);
 
 bool FolderExists(StringView path);
 
+bool IsLink(StringView path);
+
 Result<> CreateFolders(StringView path);
 
 Result<> CopyFolder(StringView from, StringView to);
 
 Result<> RenameFile(StringView from, StringView to);
 
+Result<> MoveWithoutReplacing(StringView from, StringView to);
+
 Result<> SyncFolder(StringView path);
 
 bool RemoveFile(StringView path);
+
+bool IsFileInUse(StringView path);
 
 Result<int64> GetWriteTime(StringView path);
 
@@ -50,6 +69,8 @@ int64 GetSecondsSinceWriteTime(int64 write_time);
 Result<> SetWriteTime(StringView path, int64 write_time);
 
 Result<> ListFilesWithSuffix(StringView root, StringView suffix, Array<FileEntry>& out_files);
+
+Result<> ListFolder(StringView path, Array<FolderEntry>& out_entries);
 
 Result<> ListFiles(StringView root, Span<const StringView> skipped_folder_names, Array<ListedFile>& out_files);
 
@@ -84,5 +105,7 @@ Result<> WriteFileAtomically(StringView path, ConstByteView first, ConstByteView
 Result<> WriteTextFileAtomically(StringView path, StringView text);
 
 Result<String> GetUserConfigFolder();
+
+Result<String> GetUserCacheFolder();
 
 } // namespace CR

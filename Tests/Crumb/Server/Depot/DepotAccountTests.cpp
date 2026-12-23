@@ -49,7 +49,7 @@ TEST_CASE("Depot: init makes every table and open reads the server back")
 		REQUIRE(version.has_value());
 		CHECK(*version == GetDepotSchemaSteps().Size());
 
-		for (const char* table : {"Server", "Users", "Tokens", "Depots", "Streams", "Files", "Changes", "Revisions", "Integrations", "Contents", "ContentChunks", "Chunks", "Workspaces", "PendingChanges", "Opened", "Locks", "Shelves", "ShelvedFiles", "TypeMap", "Permissions"})
+		for (const char* table : {"Server", "Users", "Tokens", "Depots", "Streams", "Files", "Changes", "Revisions", "Integrations", "Contents", "ContentChunks", "Chunks", "Workspaces", "PendingChanges", "Opened", "Locks", "Shelves", "ShelvedFiles", "TypeMap", "Permissions", "Stacks", "Pancakes"})
 		{
 			Result<Statement> statement = reader->Prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1");
 			REQUIRE(statement.has_value());

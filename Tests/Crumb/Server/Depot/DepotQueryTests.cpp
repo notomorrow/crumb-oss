@@ -216,7 +216,7 @@ TEST_CASE("Depot: a step 1 database with opened files and locks upgrades to step
 		CHECK(GetSchemaVersion(reader.Get()) == static_cast<uint32>(GetDepotSchemaSteps().Size()));
 	}
 
-	CHECK(GetDepotSchemaSteps().Size() == 2);
+	CHECK(GetDepotSchemaSteps().Size() == 3);
 	Array<DepotOpenedFile> opened;
 	REQUIRE(depot
 	            .ForEachOpened(

@@ -58,6 +58,9 @@ These are the names to use in code, messages and docs.
 | Resolve | Deciding the content of a file whose base is out of date or that a merge changed on both sides. |
 | Content | The bytes of one file revision, named by their BLAKE3 hash, the content id. |
 | Chunk | A piece of a content, 256 KiB to 4 MiB, stored once on the server under its own hash. |
+| Stack | A named line of releases from one stream, such as `beans`. |
+| Pancake | A version tagged on a submitted change of a stack, such as `beans@1.4.0`. The client builds it, never the server. |
+| Recipe | The `Pancake.cdf` at a stream's root, which says how to build its pancakes. |
 
 ## Left out
 

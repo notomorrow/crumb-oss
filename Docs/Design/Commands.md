@@ -4,7 +4,7 @@
 >
 > **Build step:** All
 >
-> **Related:** [Workspace](Workspace.md), [Shelving](Shelving.md), [Merging](Merging.md), [Code and build](Code.md)
+> **Related:** [Workspace](Workspace.md), [Shelving](Shelving.md), [Merging](Merging.md), [Pancakes](Pancakes.md), [Code and build](Code.md)
 
 Every command is an applet, and its arguments are `Arg` globals, with one syntax: `-Name value`, `-Name=value`, `-Name` alone for a bool, names ignoring case, and words without a dash as positional arguments. `crumb <command> -help` prints a command's arguments from their declarations.
 
@@ -43,6 +43,14 @@ Arg<String> gArgSubmitDescription("Submit.Description", "", "Description of the 
 | `opened [-All] [paths]` | Who has what opened and locked. `-All` covers every workspace. |
 | `print <file>[@rev] [-Out <path>]` | Writes a revision's content to standard output or a file. |
 | `verify [paths]` | Rehashes workspace files against the have list. |
+| `pancake create <stack> -Stream <path>` | Makes a stack of releases for a stream. Also `pancake stacks` to list them. |
+| `pancake publish <stack>@<version> [-Change <n>] [-Notes "..."] [-NotesFile <file>]` | Tags a change as a release, the server's newest change unless one is given. |
+| `pancake list <stack> [-Max <n>] [-All]` | A stack's pancakes, newest first. `-All` includes withdrawn ones. Also `pancake show <stack>[@<version>]`. |
+| `pancake withdraw <stack>@<version> [-Undo]` | Stops offering a pancake, or offers it again. |
+| `pancake check <stack> -Have <version>`, `pancake check -In <folder>` | Says whether the top of the stack differs from a version or from what a folder holds. |
+| `pancake build <stack>[@<version>] [-Work <folder>] [-Rebuild] [-Wait <s>]` | Fetches a pancake's sources and builds them. |
+| `pancake install <stack>[@<version>] -In <folder> [-Wait <s>] [-Start]` | Builds a pancake and installs it in a folder. |
+| `pancake update -In <folder> [-Wait <s>] [-Start]` | Brings an installed folder to the top of its stack. |
 
 ## crumbd
 

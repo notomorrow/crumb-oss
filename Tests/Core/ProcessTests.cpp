@@ -239,6 +239,21 @@ TEST_CASE("Core.Process missing program fails to start")
 	CHECK(!launched.has_value());
 }
 
+#if CR_PLATFORM_WINDOWS
+
+TEST_CASE("Core.Process cmd.exe named by a path with slashes reads only the switches given to it")
+{
+	const String args[] = {String("/c"), String("exit 7")};
+	Result<ChildProcess> child = ChildProcess::Start("C:/Windows/System32/cmd.exe", Span<const String>(args, 2), StringView());
+	REQUIRE(child);
+
+	const Result<int32> exit_code = child->Wait();
+	REQUIRE(exit_code);
+	CHECK(*exit_code == 7);
+}
+
+#endif
+
 TEST_CASE("Core.Process reads merged stdout and stderr lines and returns exit code")
 {
 	Result<ChildProcess> started = StartSelfMode("lines");

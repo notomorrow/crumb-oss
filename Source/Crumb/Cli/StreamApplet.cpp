@@ -8,7 +8,6 @@
 #include <Core/Args/Arg.hpp>
 #include <Core/Format.hpp>
 #include <Crumb/Cli/CliSupport.hpp>
-#include <Crumb/Client/Credentials.hpp>
 #include <Crumb/Client/History.hpp>
 #include <Crumb/Client/Session.hpp>
 #include <Crumb/Client/Streams.hpp>
@@ -30,30 +29,6 @@ Arg<String> gArgStreamServer("StreamApplet.Server", "", "The server, host:port, 
 Arg<bool> gArgStreamAll("StreamApplet.All", false, "Includes closed streams when listing");
 Arg<bool> gArgStreamJson("StreamApplet.Json", false, "Prints one JSON object per line");
 
-Result<Connection> OpenStreamConnection()
-{
-	if (!gArgStreamServer.Get().IsEmpty())
-	{
-		CR_TRY_ASSIGN(const String token, FromClient(FindServerToken(gArgStreamServer.Get().View())));
-		return FromClient(Connection::Open(gArgStreamServer.Get().View(), token.View()));
-	}
-
-	if (Result<Workspace> workspace = FindCurrentWorkspace())
-	{
-		return FromClient(ConnectWorkspace(*workspace));
-	}
-
-	CR_TRY_ASSIGN(const Credentials credentials, Credentials::LoadDefault());
-	if (credentials.GetEntries().Size() != 1)
-	{
-		return CR_MAKE_ERROR("Name the server with -Server host:port, since {} servers have tokens stored", credentials.GetEntries().Size());
-	}
-
-	const StringView server = credentials.GetEntries()[0].Server.View();
-	CR_TRY_ASSIGN(const String token, FromClient(FindServerToken(server)));
-	return FromClient(Connection::Open(server, token.View()));
-}
-
 } // namespace
 
 Result<void> StreamApplet::Run()
@@ -72,7 +47,7 @@ Result<void> StreamApplet::Run()
 			return CR_MAKE_ERROR("Usage: {}", kStreamUsage);
 		}
 
-		CR_TRY_ASSIGN(Connection connection, OpenStreamConnection());
+		CR_TRY_ASSIGN(Connection connection, OpenServerConnection(gArgStreamServer.Get().View()));
 		CR_TRY_ASSIGN(
 			const Array<StreamRecord> streams,
 			FromClient(ListStreams(connection, gArgStreamDepot.Get().View(), gArgStreamAll.Get())));
@@ -114,7 +89,7 @@ Result<void> StreamApplet::Run()
 			parent = parent.Substring(0, at);
 		}
 
-		CR_TRY_ASSIGN(Connection connection, OpenStreamConnection());
+		CR_TRY_ASSIGN(Connection connection, OpenServerConnection(gArgStreamServer.Get().View()));
 		CreateStreamOptions options;
 		options.Root = words[1];
 		options.ParentRoot = String(parent);
@@ -136,7 +111,7 @@ Result<void> StreamApplet::Run()
 			return CR_MAKE_ERROR("Usage: {}", kStreamUsage);
 		}
 
-		CR_TRY_ASSIGN(Connection connection, OpenStreamConnection());
+		CR_TRY_ASSIGN(Connection connection, OpenServerConnection(gArgStreamServer.Get().View()));
 		CR_TRY_ASSIGN(const StreamRecord closed, FromClient(CloseStream(connection, words[1].View())));
 		const OutputLine line{String("closed"), closed.Root, String("stream closed")};
 		return WriteOutputLines(Span<const OutputLine>(&line, 1), gArgStreamJson.Get());

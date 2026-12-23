@@ -73,6 +73,18 @@ bool TryToText(const std::filesystem::path& path, String& out_text)
 	return true;
 }
 
+bool IsLinkType(std::filesystem::file_type type)
+{
+#if defined(_WIN32)
+	if (type == std::filesystem::file_type::junction)
+	{
+		return true;
+	}
+#endif
+
+	return type == std::filesystem::file_type::symlink;
+}
+
 Result<> CheckPath(StringView path)
 {
 	if (!IsUsablePath(path))
@@ -84,6 +96,23 @@ Result<> CheckPath(StringView path)
 }
 
 #if defined(_WIN32)
+
+Result<String> ReadFolderVariable(const wchar_t* name)
+{
+	wchar_t buffer[MAX_PATH];
+	const DWORD length = GetEnvironmentVariableW(name, buffer, MAX_PATH);
+
+	if (length == 0 || length >= MAX_PATH)
+	{
+		CR_TRY_ASSIGN(const String text, WideToUtf8(Span<const wchar_t>(name, std::wcslen(name))));
+
+		return CR_MAKE_ERROR("{} is not set", text);
+	}
+
+	CR_TRY_ASSIGN(const String folder, WideToUtf8(Span<const wchar_t>(buffer, length)));
+
+	return NormalizeSlashes(folder.View());
+}
 
 constexpr DWORD kRenameFlagIgnoreReadOnlyAttribute = 0x00000040;
 
@@ -225,6 +254,18 @@ bool FolderExists(StringView path)
 	return std::filesystem::is_directory(ToPath(path), error);
 }
 
+bool IsLink(StringView path)
+{
+	if (!CheckPath(path))
+	{
+		return false;
+	}
+
+	std::error_code error;
+
+	return IsLinkType(std::filesystem::symlink_status(ToPath(path), error).type());
+}
+
 Result<> CreateFolders(StringView path)
 {
 	CR_TRY(CheckPath(path));
@@ -246,14 +287,49 @@ Result<> CopyFolder(StringView from, StringView to)
 	CR_TRY(CheckPath(to));
 
 	std::error_code error;
-	const std::filesystem::copy_options options =
+	std::filesystem::copy_options options =
 		std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing;
+#if !defined(_WIN32)
+	options |= std::filesystem::copy_options::copy_symlinks;
+#endif
 	std::filesystem::copy(ToPath(from), ToPath(to), options, error);
 
 	if (error)
 	{
 		return Error(Format("Can't copy folder {} to {}", from, to));
 	}
+
+	return {};
+}
+
+Result<> MoveWithoutReplacing(StringView from, StringView to)
+{
+	CR_TRY(CheckPath(from));
+	CR_TRY(CheckPath(to));
+
+#if defined(_WIN32)
+	CR_TRY_ASSIGN(const Array<wchar_t> wide_from, ToWidePath(from));
+	CR_TRY_ASSIGN(const Array<wchar_t> wide_to, ToWidePath(to));
+
+	if (MoveFileExW(wide_from.Data(), wide_to.Data(), 0) == 0)
+	{
+		return Error(Format("Can't move {} to {} (error {})", from, to, static_cast<uint32>(GetLastError())));
+	}
+#else
+	std::error_code error;
+
+	if (std::filesystem::symlink_status(ToPath(to), error).type() != std::filesystem::file_type::not_found)
+	{
+		return Error(Format("Can't move {} to {}, which exists", from, to));
+	}
+
+	std::filesystem::rename(ToPath(from), ToPath(to), error);
+
+	if (error)
+	{
+		return Error(Format("Can't move {} to {}", from, to));
+	}
+#endif
 
 	return {};
 }
@@ -361,6 +437,52 @@ bool RemoveFile(StringView path)
 	std::error_code error;
 
 	return std::filesystem::remove(ToPath(path), error);
+}
+
+bool IsFileInUse(StringView path)
+{
+	if (!CheckPath(path))
+	{
+		return false;
+	}
+
+#if defined(_WIN32)
+	const Result<Array<wchar_t>> wide = ToWidePath(path);
+
+	if (!wide)
+	{
+		return false;
+	}
+
+	const HANDLE file = CreateFileW(
+		wide->Data(),
+		FILE_WRITE_DATA,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_FLAG_OPEN_REPARSE_POINT,
+		nullptr);
+
+	if (file == INVALID_HANDLE_VALUE)
+	{
+		return GetLastError() == ERROR_SHARING_VIOLATION;
+	}
+
+	CloseHandle(file);
+
+	return false;
+#else
+	const int file = ::open(String(path).CStr(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+
+	if (file < 0)
+	{
+		return errno == ETXTBSY;
+	}
+
+	::close(file);
+
+	return false;
+#endif
 }
 
 Result<int64> GetWriteTime(StringView path)
@@ -527,7 +649,45 @@ Result<> ListFilesWithSuffix(StringView root, StringView suffix, Array<FileEntry
 
 	if (!complete)
 	{
-		return Error(Format("Can't read everything under {}", root));
+		return Error(Format("Could not list all file names under {}", root));
+	}
+
+	return {};
+}
+
+Result<> ListFolder(StringView path, Array<FolderEntry>& out_entries)
+{
+	CR_TRY(CheckPath(path));
+
+	std::error_code error;
+	std::filesystem::directory_iterator iterator(ToPath(path), error);
+	const std::filesystem::directory_iterator end;
+
+	for (; !error && iterator != end; iterator.increment(error))
+	{
+		FolderEntry entry;
+
+		if (!TryToText(iterator->path().filename(), entry.Name))
+		{
+			return Error(Format("The name for {} is not valid Unicode", path));
+		}
+
+		const std::filesystem::file_type type = iterator->symlink_status(error).type();
+
+		if (error)
+		{
+			break;
+		}
+
+		entry.Kind = IsLinkType(type)                                ? EFolderEntry::Link
+		             : type == std::filesystem::file_type::directory ? EFolderEntry::Folder
+		                                                             : EFolderEntry::File;
+		out_entries.PushBack(std::move(entry));
+	}
+
+	if (error)
+	{
+		return Error(Format("Could not list {}", path));
 	}
 
 	return {};
@@ -581,7 +741,7 @@ Result<> ListFilesEntering(
 
 	if (!complete)
 	{
-		return Error(Format("Can't read everything under {}", root));
+		return Error(Format("Could not list the files in {}", root));
 	}
 
 	return {};
@@ -596,7 +756,7 @@ Result<uint64> GetFileSize(StringView path)
 
 	if (error)
 	{
-		return Error(Format("Can't read the size of {}", path));
+		return Error(Format("Could not fetch the size of {}", path));
 	}
 
 	return static_cast<uint64>(size);
@@ -638,7 +798,7 @@ Result<> RemoveFolder(StringView path)
 
 	if (error)
 	{
-		return Error(Format("Can't remove folder {}", path));
+		return Error(Format("Could not remove the folder {}", path));
 	}
 
 	return {};
@@ -670,7 +830,7 @@ Result<> SetFileReadOnly(StringView path, bool read_only)
 
 	if (stat(text.CStr(), &status) != 0)
 	{
-		return Error(Format("Can't read the permissions of {}", path));
+		return Error(Format("Could not read the permissions of {}", path));
 	}
 
 	const mode_t mode = status.st_mode & 07777;
@@ -678,7 +838,7 @@ Result<> SetFileReadOnly(StringView path, bool read_only)
 
 	if (changed != mode && chmod(text.CStr(), changed) != 0)
 	{
-		return Error(Format("Can't change the read-only state of {}", path));
+		return Error(Format("Could not change the read-only state of {}", path));
 	}
 #endif
 
@@ -730,7 +890,7 @@ Result<> SetFileExecutable(StringView path, bool executable)
 
 	if (stat(text.CStr(), &status) != 0)
 	{
-		return Error(Format("Can't read the permissions of {}", path));
+		return Error(Format("Could not read the permissions of {}", path));
 	}
 
 	const mode_t mode = status.st_mode & 07777;
@@ -739,7 +899,7 @@ Result<> SetFileExecutable(StringView path, bool executable)
 
 	if (changed != mode && chmod(text.CStr(), changed) != 0)
 	{
-		return Error(Format("Can't change the execute permission of {}", path));
+		return Error(Format("Could not change the execution permission of {}", path));
 	}
 #endif
 
@@ -968,7 +1128,7 @@ Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView se
 
 	if (file < 0)
 	{
-		return Error(Format("Can't create {}", path));
+		return Error(Format("Could not create {}", path));
 	}
 
 	const bool ok = WriteAll(file, first) && WriteAll(file, second) && fsync(file) == 0;
@@ -977,7 +1137,7 @@ Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView se
 
 	if (!ok)
 	{
-		return Error(Format("Can't write {}", path));
+		return Error(Format("Could not write {}", path));
 	}
 
 	return {};
@@ -1009,20 +1169,37 @@ Result<> WriteTextFileAtomically(StringView path, StringView text)
 	return WriteFileAtomically(path, Span<const char>(text.Data(), text.Size()).ToByteView());
 }
 
+Result<String> GetUserCacheFolder()
+{
+#if CR_PLATFORM_WINDOWS
+	return ReadFolderVariable(L"LOCALAPPDATA");
+#else
+	const char* home = std::getenv("HOME");
+
+#	if CR_PLATFORM_LINUX
+	if (const char* xdg_cache = std::getenv("XDG_CACHE_HOME"); xdg_cache != nullptr && xdg_cache[0] == '/')
+	{
+		return String(StringView(xdg_cache));
+	}
+#	endif
+
+	if (home == nullptr || home[0] == '\0')
+	{
+		return CR_MAKE_ERROR("HOME is not set");
+	}
+
+#	if CR_PLATFORM_MACOS
+	return JoinPath(StringView(home), "Library/Caches");
+#	else
+	return JoinPath(StringView(home), ".cache");
+#	endif
+#endif
+}
+
 Result<String> GetUserConfigFolder()
 {
 #if CR_PLATFORM_WINDOWS
-	wchar_t buffer[MAX_PATH];
-	const DWORD length = GetEnvironmentVariableW(L"APPDATA", buffer, MAX_PATH);
-
-	if (length == 0 || length >= MAX_PATH)
-	{
-		return CR_MAKE_ERROR("APPDATA is not set");
-	}
-
-	CR_TRY_ASSIGN(const String folder, WideToUtf8(Span<const wchar_t>(buffer, length)));
-
-	return NormalizeSlashes(folder.View());
+	return ReadFolderVariable(L"APPDATA");
 #else
 	const char* home = std::getenv("HOME");
 

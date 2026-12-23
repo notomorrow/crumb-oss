@@ -10,14 +10,18 @@
 #include <Core/Containers/StringView.hpp>
 #include <Core/Result.hpp>
 #include <Crumb/Cli/CliOutput.hpp>
+#include <Crumb/Client/Connection.hpp>
 #include <Crumb/Client/Transfer.hpp>
 #include <Crumb/Client/Workspace/Workspace.hpp>
 
 namespace CR::Cli {
 
 Result<String> GetCurrentFolder();
+Result<> SetCurrentFolder(StringView folder);
 
 Result<Workspace> FindCurrentWorkspace();
+
+Result<Connection> OpenServerConnection(StringView server);
 
 Array<String> GetPositionalWords();
 

@@ -136,8 +136,15 @@ void AppendQuotedArgument(String& command_line, StringView text)
 
 String BuildWindowsCommandLine(StringView program, Span<const String> args)
 {
+	String native_program;
+
+	for (const char character : program)
+	{
+		native_program += character == '/' ? '\\' : character;
+	}
+
 	String command_line;
-	AppendQuotedArgument(command_line, program);
+	AppendQuotedArgument(command_line, native_program.View());
 
 	for (const String& arg : args)
 	{

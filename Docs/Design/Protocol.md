@@ -65,6 +65,7 @@ Transfer connections do steps 1 and 2 and then only chunk messages.
 | Submit | `BeginSubmit`, `CommitSubmit`, `SubmitShelf` |
 | Shelves | `ShelveFiles`, `ListShelves`, `DescribeShelf`, `DeleteShelf`, `UnshelveFiles` |
 | Streams and merging | `CreateStream`, `ListStreams`, `CloseStream`, `PlanMerge`, `ScheduleResolve`, `RecordResolve` |
+| Pancakes | `CreateStack`, `ListStacks`, `PublishPancake`, `ListPancakes`, `GetPancake`, `WithdrawPancake` |
 | Admin | `CreateUser`, `SetPermissions`, `SetTypeMap`, `GetServerInfo` |
 
 Every request that changes state is safe to send again. `OpenFiles` on an already opened file succeeds, `PutChunks` of a stored chunk succeeds, and a submit carries a key the client chose, a UUID stored on the change, so a retry after a lost answer finds the change already submitted and returns its number. The pending change id can't do that job, since the default pending change never goes away.

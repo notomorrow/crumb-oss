@@ -213,7 +213,7 @@ Array<OutputLine> DescribeSubmitResult(const SubmitChangeResult& result)
 	}
 
 	String detail = Format(
-		"submitted {} file(s); {} chunk(s) missing on the server, {} sent ({} raw, {} on the wire)",
+		"submitted {} file(s) | {} chunk(s) were missing on the server | {} chunks sent ({} raw, {} sent)",
 		result.Files.Size(),
 		result.MissingChunks,
 		result.Upload.ChunksSent,
@@ -401,8 +401,8 @@ String DescribeRefusal(const OpenedRecord& record, bool offer_sync)
 	case EErrorCode::LockedByOther:
 		return Format("locked by {}@{} since {}", record.LockUserName, record.LockWorkspaceName, FormatUtcTime(record.LockTime));
 	case EErrorCode::OutOfDate:
-		return offer_sync ? Format("exclusive and behind head @{}; sync it first, or use -Sync", record.HeadChange)
-		                  : Format("exclusive and behind head @{}; sync it first", record.HeadChange);
+		return offer_sync ? Format("exclusive and behind head @{}. changes need to be synced, or use -Sync", record.HeadChange)
+		                  : Format("exclusive and behind head @{}. changes need to be synced.", record.HeadChange);
 	case EErrorCode::NotFound:
 		return String("opened for add, so there is no file to lock yet");
 	default:
@@ -880,7 +880,7 @@ Array<OutputLine> DescribeUnshelveResult(const UnshelveResult& result)
 				}
 
 				detail = Format(
-					"{} (changes in between: {}; use -Force to override)",
+					"{} (changes in between {}, use -Force to override)",
 					file.RefusalDetail.IsEmpty() ? StringView("newer revisions exist") : file.RefusalDetail.View(),
 					changes_text);
 			}
@@ -920,7 +920,7 @@ Array<OutputLine> DescribeUnshelveResult(const UnshelveResult& result)
 
 		if (file.Outcome == EUnshelveOutcome::ScheduleShelfResolve)
 		{
-			detail.Append(Format("; run crumb resolve to merge against {}", FormatPendingChangeId(result.ShelfChange)).View());
+			detail.Append(Format(". run `crumb resolve` to merge against {}", FormatPendingChangeId(result.ShelfChange)).View());
 		}
 
 		lines.PushBack(OutputLine{std::move(state), file.Opened.StreamPath, std::move(detail)});

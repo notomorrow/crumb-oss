@@ -9,6 +9,8 @@
 #include <Core/Format.hpp>
 #include <Core/IO/File.hpp>
 #include <Core/Reflection/EnumFormat.hpp>
+#include <Crumb/Client/Credentials.hpp>
+#include <Crumb/Client/Session.hpp>
 
 #include <filesystem>
 #include <string>
@@ -31,11 +33,52 @@ Result<String> GetCurrentFolder()
 	return String(StringView(reinterpret_cast<const char*>(text.data()), text.size()));
 }
 
+Result<> SetCurrentFolder(StringView folder)
+{
+	std::error_code error;
+	std::filesystem::current_path(
+		std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(folder.Data()), folder.Size())),
+		error);
+
+	if (error)
+	{
+		return CR_MAKE_ERROR("Can't make {} the current folder", folder);
+	}
+
+	return {};
+}
+
 Result<Workspace> FindCurrentWorkspace()
 {
 	CR_TRY_ASSIGN(const String folder, GetCurrentFolder());
 
 	return Workspace::Find(folder.View());
+}
+
+Result<Connection> OpenServerConnection(StringView server)
+{
+	String chosen(server);
+
+	if (chosen.IsEmpty())
+	{
+		if (const Result<Workspace> workspace = FindCurrentWorkspace())
+		{
+			return FromClient(ConnectWorkspace(*workspace));
+		}
+
+		CR_TRY_ASSIGN(const Credentials credentials, Credentials::LoadDefault());
+
+		if (credentials.GetEntries().Size() != 1)
+		{
+			return CR_MAKE_ERROR("Name the server with -Server host:port, since {} servers have tokens stored", credentials.GetEntries().Size());
+		}
+
+		chosen = credentials.GetEntries()[0].Server;
+	}
+
+	CR_TRY_ASSIGN(const String token, FromClient(FindServerToken(chosen.View())));
+
+	return FromClient(Connection::Open(chosen.View(), token.View()));
 }
 
 Array<String> GetPositionalWords()

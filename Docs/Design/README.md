@@ -19,6 +19,7 @@ The design for Crumb, a centralized version control system in the Perforce mould
 | [Workspace](Workspace.md) | The client's folder and its state, read-only files, checkout, exclusive locks, sync, reconcile and the submit sequence. |
 | [Shelving](Shelving.md) | Storing a pending change's files on the server without submitting, and unshelving them anywhere. |
 | [Merging](Merging.md) | Stream to stream merges, integration history, picking the base, resolve, the text merge and binary files. |
+| [Pancakes](Pancakes.md) | Releases: stacks, versions tagged on changes, the recipe that builds one on the client, and how an app updates itself. |
 | [Protocol](Protocol.md) | Transport, framing, sessions, authentication, permissions and the message list. |
 | [Commands](Commands.md) | The `crumb` and `crumbd` command lines. |
 | [Desktop client](Gui.md) | `crumbui`, the wxWidgets desktop program: its layout, pages, dialogs, threading and build. |
