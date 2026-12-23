@@ -2,9 +2,7 @@
 
 Crumb is a centralized version control system for game projects.
 
-
 The server  portion is `crumbd` which tracks changes between files and is run on a remote server. The client is `crumb`, and it keeps a workspace of read-only files that need to be checked out (claimed) before they can be edited.
-As well, you can optionally host a web frontend for viewing files and history (see "Serving the read-only web frontend" in this README), and client integration with other applications is fairly straightforward.
 
 If you run into any issues, feel free to submit a PR or an issue ticket.
 
