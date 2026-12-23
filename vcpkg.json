@@ -1,0 +1,30 @@
+{
+	"$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+	"name": "crumb",
+	"version": "0.1.0",
+	"builtin-baseline": "319504a5326aa870edde46438c5455fa76305a56",
+	"dependencies": [
+		"argon2",
+		"blake3",
+		"doctest",
+		{
+			"name": "mbedtls",
+			"features": [
+				{
+					"name": "pthreads",
+					"platform": "!windows"
+				}
+			]
+		},
+		"sqlite3",
+		"zstd"
+	],
+	"features": {
+		"gui": {
+			"description": "The crumbui desktop client, over wxWidgets",
+			"dependencies": [
+				"wxwidgets"
+			]
+		}
+	}
+}

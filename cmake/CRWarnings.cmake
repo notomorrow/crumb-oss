@@ -1,0 +1,17 @@
+include_guard(GLOBAL)
+
+option(CR_WARNINGS_AS_ERRORS "Treat compiler warnings as errors in Crumb code" ON)
+
+function(cr_set_warnings target)
+	if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+		target_compile_options(${target} PRIVATE /W4)
+		if(CR_WARNINGS_AS_ERRORS)
+			target_compile_options(${target} PRIVATE /WX)
+		endif()
+	else()
+		target_compile_options(${target} PRIVATE -Wall -Wextra)
+		if(CR_WARNINGS_AS_ERRORS)
+			target_compile_options(${target} PRIVATE -Werror)
+		endif()
+	endif()
+endfunction()

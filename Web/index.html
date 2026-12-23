@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+	<meta name="color-scheme" content="light dark">
+	<title>crumb</title>
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+	<div id="login-view" class="login-wrap" hidden>
+		<form id="login-form" class="login-card" autocomplete="off">
+			<div class="login-brand">
+				<span class="brand-mark" aria-hidden="true"></span>
+				<h1>crumb</h1>
+			</div>
+			<p class="login-sub">Read-only depot viewer. Sign in with a server token from <code>crumbd user token &lt;name&gt;</code>.</p>
+			<label class="field">
+				<span class="field-label">Access token</span>
+				<input id="login-token" type="password" name="token" placeholder="Paste token" required autocapitalize="none" spellcheck="false">
+			</label>
+			<div id="login-error" class="alert alert-error" role="alert" hidden></div>
+			<button type="submit" class="btn btn-primary btn-block" id="login-submit">Sign in</button>
+		</form>
+	</div>
+
+	<div id="app-shell" hidden>
+		<header class="topbar">
+			<div class="topbar-inner">
+				<a class="brand" href="#/changes" aria-label="Crumb home">
+					<span class="brand-mark" aria-hidden="true"></span>
+					<span class="brand-name">crumb</span>
+				</a>
+
+				<div class="stream-picker">
+					<label class="sr-only" for="stream-select">Stream</label>
+					<select id="stream-select" title="Active stream"></select>
+				</div>
+
+				<div class="topbar-actions">
+					<span id="user-badge" class="user-badge" hidden></span>
+					<button type="button" id="theme-toggle" class="icon-btn" title="Toggle theme" aria-label="Toggle color theme">◐</button>
+					<button type="button" id="logout-btn" class="btn btn-ghost btn-sm" hidden>Sign out</button>
+				</div>
+			</div>
+
+			<nav class="tabs" aria-label="Primary">
+				<a class="tab" data-tab="changes" href="#/changes">Changes</a>
+				<a class="tab" data-tab="files" href="#/files">Files</a>
+				<a class="tab" data-tab="opened" href="#/opened">Opened</a>
+			</nav>
+		</header>
+
+		<main id="main" class="main" tabindex="-1"></main>
+
+		<footer class="footer">
+			<span id="footer-info">Read-only web view</span>
+		</footer>
+	</div>
+
+	<script src="app.js" defer></script>
+</body>
+</html>
