@@ -10,6 +10,7 @@
 #include <Core/Format.hpp>
 #include <Core/TextParsing.hpp>
 #include <Core/Utf8.hpp>
+#include <Core/StringUtil.hpp>
 
 namespace CR {
 

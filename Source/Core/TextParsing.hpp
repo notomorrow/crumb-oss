@@ -224,21 +224,6 @@ inline bool ParseClampedInteger(
 }
 
 
-inline String ToLowerAscii(StringView text)
-{
-	String lower;
-	lower.Reserve(text.Size());
-
-	for (size_t i = 0; i < text.Size(); ++i)
-	{
-		const char character = ToLowerAscii(text[i]);
-		lower.Append(StringView(&character, 1));
-	}
-
-	return lower;
-}
-
-
 inline Array<StringView> SplitWhitespace(StringView text)
 {
 	Array<StringView> pieces;

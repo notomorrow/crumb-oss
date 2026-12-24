@@ -7,6 +7,8 @@
 
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
+#include <Core/StringUtil.hpp>
+
 #include <Crumb/Client/Workspace/Workspace.hpp>
 
 #include "WorkspaceTestSupport.hpp"
@@ -15,25 +17,10 @@
 
 #include <filesystem>
 
+
 using namespace CR;
 
 namespace {
-
-
-String ToUpperAscii(StringView path)
-{
-	String upper = path;
-
-	for (size_t index = 0; index < upper.Size(); ++index)
-	{
-		if (upper[index] >= 'a' && upper[index] <= 'z')
-		{
-			upper[index] = static_cast<char>(upper[index] - 'a' + 'A');
-		}
-	}
-
-	return upper;
-}
 
 
 String CanonicalOf(StringView path)
