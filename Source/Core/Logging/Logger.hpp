@@ -53,6 +53,34 @@ public:
 
 	void Log(const LogRecord& record);
 	[[noreturn]] void LogFatal(const LogRecord& record);
+
+	/// Writes the default output on a thread of its own from here on, so logging never waits for whoever reads it.
+	void StartThread();
+
+	/// Writes what is waiting and goes back to writing on the thread that logs. If nothing reads the output, it gives up
+	/// after a second and leaves the thread as it is.
+	void StopThread();
+
+	/// Waits until the log's thread has written every line so far, for a second at most.
+	void Flush();
+};
+
+/// Keeps the log on its own thread while it lives, for a program whose threads must not wait for whoever reads its log.
+class ScopedLogThread
+{
+public:
+	ScopedLogThread()
+	{
+		Logger::GetInstance().StartThread();
+	}
+
+	ScopedLogThread(const ScopedLogThread&) = delete;
+	ScopedLogThread& operator=(const ScopedLogThread&) = delete;
+
+	~ScopedLogThread()
+	{
+		Logger::GetInstance().StopThread();
+	}
 };
 
 } // namespace CR
