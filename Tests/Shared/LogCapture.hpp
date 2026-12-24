@@ -33,7 +33,7 @@ struct CapturedLogRecord
 		record.pChannel = pChannel;
 		record.Thread = Thread;
 		record.Timestamp = Timestamp;
-		record.pFile = pFile;
+		record.pFileName = pFile;
 		record.Line = Line;
 		record.bFatal = bFatal;
 		record.Message = Message.View();
@@ -96,7 +96,7 @@ private:
 				record.pChannel,
 				record.Thread,
 				record.Timestamp,
-				record.pFile,
+				record.pFileName,
 				record.Line,
 				record.bFatal,
 				record.Message});

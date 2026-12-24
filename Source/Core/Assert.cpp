@@ -6,7 +6,6 @@
 #include <Core/Assert.hpp>
 
 #include <Core/IO/File.hpp>
-#include <Core/Logging/Logger.hpp>
 
 #include <atomic>
 #include <cstdio>
@@ -116,7 +115,6 @@ void ReportAssertFailure(const char* expression, const char* file, int line, con
 void AssertFailed(const char* expression, const char* file, int line, const char* message)
 {
 	ReportAssertFailure(expression, file, line, message);
-	Logger::GetInstance().Flush();
 	std::abort();
 }
 

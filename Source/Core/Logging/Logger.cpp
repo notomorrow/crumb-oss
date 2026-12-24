@@ -8,28 +8,16 @@
 #include <Core/Containers/Array.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/File.hpp>
-#include <Core/Logging/LogWriter.hpp>
 #include <Core/Threads/LockGuard.hpp>
-#include <Core/Threads/SpinLock.hpp>
 #include <Core/Time.hpp>
 
-#include <cerrno>
-#include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
-
-#if CR_PLATFORM_WINDOWS
-#	include <io.h>
-#else
-#	include <unistd.h>
-#endif
 
 namespace CR {
 
 namespace {
-
-constexpr size_t kMaxWaitingLogBytes = 1024 * 1024;
-constexpr uint32 kLogFlushMilliseconds = 1000;
 
 struct LogRedirect
 {
@@ -39,49 +27,11 @@ struct LogRedirect
 	LogRedirectFn pWriteFn = nullptr;
 };
 
-/// Writes to standard error past its stream, whose lock a blocked write would otherwise hold when the process exits.
-void WriteToErrorDescriptor(void*, StringView text)
-{
-#if CR_PLATFORM_WINDOWS
-	const int descriptor = _fileno(stderr);
-#else
-	const int descriptor = STDERR_FILENO;
-#endif
-
-	if (descriptor < 0)
-	{
-		return;
-	}
-
-	while (!text.IsEmpty())
-	{
-#if CR_PLATFORM_WINDOWS
-		const auto written = _write(descriptor, text.Data(), static_cast<unsigned int>(text.Size()));
-#else
-		const auto written = write(descriptor, text.Data(), text.Size());
-#endif
-
-		if (written < 0 && errno == EINTR)
-		{
-			continue;
-		}
-
-		if (written <= 0)
-		{
-			return;
-		}
-
-		text = text.Substring(static_cast<size_t>(written));
-	}
-}
-
 struct LoggerState
 {
-	SpinLock Lock;
+	std::mutex Mutex;
 	Array<LogRedirect> Redirects;
 	int32 NextRedirectId = 1;
-	LogWriter Writer{&WriteToErrorDescriptor, nullptr, kMaxWaitingLogBytes};
-	bool bOnThread = false;
 };
 
 LoggerState& GetLoggerState()
@@ -138,49 +88,28 @@ void EmitRecord(const LogRecord& record)
 
 	{
 		LoggerState& state = GetLoggerState();
-		UniqueLock lock(state.Lock);
+		UniqueLock lock(state.Mutex);
 
 		if (!WriteToRedirects(state, record))
 		{
-			return;
-		}
-
-		if (state.bOnThread)
-		{
-			state.Writer.Add(line.View(), record.bFatal);
-
 			return;
 		}
 	}
 
 	File& stream = File::StandardError();
 	File::Lock file_lock(stream);
+
 	(void)stream.Write(line.View());
 	(void)stream.Flush();
 }
 
-LogRecord MakeRecord(
-	const LogChannelBase& channel,
-	ELogLevel level,
-	const char* file_name,
-	int32 line_number,
-	StringView message,
-	bool fatal)
-{
-	LogRecord record;
-	record.Level = level;
-	record.pChannel = &channel;
-	record.Thread = CurrentThreadId();
-	record.Timestamp = NowMilliseconds();
-	record.pFile = file_name;
-	record.Line = line_number;
-	record.bFatal = fatal;
-	record.Message = message;
-
-	return record;
-}
-
 } // namespace
+
+
+LogRecord::LogRecord(const LogChannelBase& channel, ELogLevel level, const char* filename, int32 line_number, StringView message, bool fatal)
+	: Level(level), pChannel(&channel), Thread(CurrentThreadId()), Timestamp(NowMilliseconds()), pFileName(filename), Line(line_number), bFatal(fatal), Message(message)
+{
+}
 
 StringView LogLevelToString(ELogLevel level)
 {
@@ -226,7 +155,7 @@ Logger& Logger::GetInstance()
 int32 Logger::AddRedirect(Span<const LogChannelBase* const> channels, void* context, LogRedirectFn write_fn)
 {
 	LoggerState& state = GetLoggerState();
-	UniqueLock lock(state.Lock);
+	UniqueLock lock(state.Mutex);
 
 	LogRedirect redirect;
 	redirect.Id = state.NextRedirectId++;
@@ -247,7 +176,7 @@ int32 Logger::AddRedirect(Span<const LogChannelBase* const> channels, void* cont
 void Logger::RemoveRedirect(int32 id)
 {
 	LoggerState& state = GetLoggerState();
-	UniqueLock lock(state.Lock);
+	UniqueLock lock(state.Mutex);
 
 	for (size_t index = 0; index < state.Redirects.Size(); ++index)
 	{
@@ -273,48 +202,7 @@ void Logger::Log(const LogRecord& record)
 void Logger::LogFatal(const LogRecord& record)
 {
 	EmitRecord(record);
-	Flush();
 	std::abort();
-}
-
-void Logger::StartThread()
-{
-	LoggerState& state = GetLoggerState();
-	UniqueLock lock(state.Lock);
-
-	if (!state.bOnThread)
-	{
-		state.bOnThread = state.Writer.Start();
-	}
-}
-
-void Logger::StopThread()
-{
-	LoggerState& state = GetLoggerState();
-
-	if (!state.Writer.Flush(kLogFlushMilliseconds))
-	{
-		return;
-	}
-
-	{
-		UniqueLock lock(state.Lock);
-
-		if (!state.bOnThread)
-		{
-			return;
-		}
-
-		state.bOnThread = false;
-	}
-
-	state.Writer.Stop();
-	state.Writer.Join();
-}
-
-void Logger::Flush()
-{
-	(void)GetLoggerState().Writer.Flush(kLogFlushMilliseconds);
 }
 
 void LogFormatted(
@@ -326,13 +214,15 @@ void LogFormatted(
 	std::format_args args)
 {
 	const std::string formatted = std::vformat(std::string_view(format.Data(), format.Size()), args);
-	const LogRecord record = MakeRecord(
+	
+	const LogRecord record {
 		channel,
 		level,
 		file_name,
 		line_number,
 		StringView(formatted.data(), formatted.size()),
-		false);
+		false
+	};
 
 	Logger::GetInstance().Log(record);
 }
@@ -345,13 +235,13 @@ void LogFatalFormatted(
 	std::format_args args)
 {
 	const std::string formatted = std::vformat(std::string_view(format.Data(), format.Size()), args);
-	const LogRecord record = MakeRecord(
+	const LogRecord record{
 		channel,
 		ELogLevel::Error,
 		file_name,
 		line_number,
 		StringView(formatted.data(), formatted.size()),
-		true);
+		true};
 
 	Logger::GetInstance().LogFatal(record);
 }
