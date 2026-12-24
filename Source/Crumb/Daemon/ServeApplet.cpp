@@ -7,6 +7,7 @@
 
 #include <Core/Args/Arg.hpp>
 #include <Core/Format.hpp>
+#include <Core/Logging/Logger.hpp>
 #include <Core/Macros.hpp>
 #include <Core/Threads/Thread.hpp>
 #include <Crumb/Daemon/DaemonLog.hpp>
@@ -141,6 +142,7 @@ Result<void> ServeApplet::Run()
 
 	gStopSignalled.store(false, std::memory_order_relaxed);
 	const ScopedStopSignalHandlers handlers;
+	const ScopedLogThread log_thread;
 
 	ServerSettings settings;
 	settings.Root = gArgServeRoot.Get();
