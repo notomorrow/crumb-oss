@@ -1,14 +1,15 @@
 # Crumb
 
-Crumb is a centralized version control system for game projects.
+Crumb is a centralized version control system for game projects with massive content files. It supports content chunking to reduce merge collisions and prevent data loss, exclusive file locking, and also has support for high-churn or large intermediate files where you only need to store limited history.
+Everything is configurable to your project!
 
-The server  portion is `crumbd` which tracks changes between files and is run on a remote server. The client is `crumb`, and it keeps a workspace of read-only files that need to be checked out (claimed) before they can be edited.
+The server portion is `crumbd` which tracks changes between files and is run on a remote server. The client is `crumb`, and it keeps a workspace of read-only files that need to be checked out (claimed) before they can be edited.
 
-If you run into any issues, feel free to submit a PR or an issue ticket.
+If you run into any issues, feel free to submit a PR or an issue ticket!
 
 ## Building
 
-Crumb requires with CMake 3.30+, C++23, and vcpkg.
+Crumb requires with CMake 3.30+, Clang or MSVC supporting C++23, and vcpkg.
 
 An example of a Linux build:
 
@@ -180,6 +181,15 @@ crumbd serve -Root /srv/crumb -WebPort 8080 -WebDir /var/www/crumb
 which can then be served by `nginx` or similar.
 
 
+## Third Party
+I would like to thank the contributors and maintainers for these excellent libraries used in Crumb!
+
+| Name                 | License           | Link 																| Usage																				|
+| -------------------- | ----------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------|
+| zstd 				   | BSD for Zstd      | [repo link](https://github.com/meta/zstd)							| Per-chunk compression															  	|
+| blake3 			   | Apache 2.0 / CC0  | [repo link](https://github.com/BLAKE3-team/BLAKE3)					| Cryptographic hashing for content and chunk integrity							  	|
+| sqlite3 			   | Public Domain	   | [repo link](https://github.com/sqlite/sqlite)						| Metadata, small chunk storage, workspace state (have list, etc.)				  	|
+| argon2 			   | Apache 2.0 / CC0  | [repo link](https://github.com/p-h-c/phc-winner-argon2)			| Password hashing (not used yet, currently only token auth)						|
 
 ## Design
 

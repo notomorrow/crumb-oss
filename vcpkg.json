@@ -18,13 +18,5 @@
 		},
 		"sqlite3",
 		"zstd"
-	],
-	"features": {
-		"gui": {
-			"description": "The crumbui desktop client, over wxWidgets",
-			"dependencies": [
-				"wxwidgets"
-			]
-		}
-	}
+	]
 }
