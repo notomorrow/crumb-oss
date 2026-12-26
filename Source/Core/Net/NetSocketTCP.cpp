@@ -381,6 +381,18 @@ Result<> NetSocketTCP::ConnectToHost(StringView host, uint16 port)
 
 Result<size_t> NetSocketTCP::Receive(ByteView out_bytes)
 {
+	CR_TRY_ASSIGN(const Optional<size_t> count, ReceiveOrTimeout(out_bytes));
+
+	if (!count.HasValue())
+	{
+		return Error("Timed out receiving on a TCP socket");
+	}
+
+	return *count;
+}
+
+Result<Optional<size_t>> NetSocketTCP::ReceiveOrTimeout(ByteView out_bytes)
+{
 	if (!IsValid())
 	{
 		return Error("The socket isn't open");
@@ -403,18 +415,18 @@ Result<size_t> NetSocketTCP::Receive(ByteView out_bytes)
 
 			if (IsShutdownError(error))
 			{
-				return size_t(0);
+				return Optional<size_t>(size_t(0));
 			}
 
 			if (IsTimeoutError(error))
 			{
-				return Error("Timed out receiving on a TCP socket");
+				return Optional<size_t>();
 			}
 
 			return Error(Format("Failed to receive on a TCP socket (error {})", error));
 		}
 
-		return static_cast<size_t>(received);
+		return Optional<size_t>(static_cast<size_t>(received));
 	}
 }
 

@@ -10,6 +10,7 @@
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/TextParsing.hpp>
+#include <Core/Threads/TaskSystem.hpp>
 #include <Crumb/Client/Connection.hpp>
 #include <Crumb/Client/History.hpp>
 #include <Crumb/Client/PendingChanges.hpp>
@@ -32,6 +33,7 @@ namespace CR {
 namespace {
 
 constexpr StringView kShelfResolvePrefix = "ShelfResolve:";
+constexpr uint64 kLargeShelfChunkBytes = 4 * kMiB;
 
 bool ParseU64(StringView text, uint64& out_value)
 {
@@ -262,8 +264,92 @@ ClientResult<ShelveResult> ShelveFiles(Workspace& workspace, Connection& connect
 	Array<ShelvedFileRecord> shelved_records;
 	shelved_records.Reserve(selected.Size());
 
-	for (const OpenedRecord& record : selected)
+	struct PreparedShelfFile
 	{
+		String LocalPath;
+		ChunkedContent Chunked;
+		Optional<Error> ChunkError;
+		bool bHasContent = false;
+	};
+
+	Array<PreparedShelfFile> prepared;
+	prepared.Resize(selected.Size());
+	Array<uint32> small_indices;
+	Array<uint32> large_indices;
+
+	for (uint32 index = 0; index < selected.Size(); ++index)
+	{
+		const OpenedRecord& record = selected[index];
+
+		if (!IsRemovingAction(record.Action))
+		{
+			CR_TRY_ASSIGN(prepared[index].LocalPath, workspace.ToLocalPath(record.StreamPath.View()));
+
+			if (!FileExists(prepared[index].LocalPath.View()))
+			{
+				return RemoteError(CR_MAKE_ERROR("{} is opened for {} but is missing from disk", record.StreamPath, record.Action));
+			}
+
+			prepared[index].bHasContent = true;
+			const Result<uint64> file_size = GetFileSize(prepared[index].LocalPath.View());
+
+			if (file_size && *file_size >= kLargeShelfChunkBytes)
+			{
+				large_indices.PushBack(index);
+			}
+			else
+			{
+				small_indices.PushBack(index);
+			}
+		}
+	}
+
+	const ChunkerSettings& chunker_settings = connection.GetChunkerSettings();
+	TaskSystem* tasks = options.Transfer.pTasks;
+
+	auto chunk_index = [&](uint32 index, TaskSystem* inner_tasks) {
+		Result<ChunkedContent> chunked =
+			ChunkStoredForm(prepared[index].LocalPath.View(), selected[index].Type, chunker_settings, inner_tasks);
+
+		if (chunked)
+		{
+			prepared[index].Chunked = std::move(*chunked);
+		}
+		else
+		{
+			prepared[index].ChunkError = std::move(chunked.error());
+		}
+	};
+
+	if (tasks != nullptr && tasks->IsRunning() && small_indices.Size() >= 2)
+	{
+		tasks->ParallelForEach(static_cast<uint32>(small_indices.Size()), [&](uint32 pos) {
+			chunk_index(small_indices[pos], nullptr);
+		});
+	}
+	else
+	{
+		for (const uint32 index : small_indices)
+		{
+			chunk_index(index, tasks);
+		}
+	}
+
+	for (const uint32 index : large_indices)
+	{
+		chunk_index(index, tasks);
+	}
+
+	for (size_t index = 0; index < selected.Size(); ++index)
+	{
+		const OpenedRecord& record = selected[index];
+		PreparedShelfFile& item = prepared[index];
+
+		if (item.ChunkError.HasValue())
+		{
+			return RemoteError(CR_MAKE_ERROR("{} can't be read: {}", record.StreamPath, item.ChunkError->Message()));
+		}
+
 		SubmitFile file;
 		file.Record.StreamPath = record.StreamPath;
 		file.Record.Action = record.Action;
@@ -275,29 +361,14 @@ ClientResult<ShelveResult> ShelveFiles(Workspace& workspace, Connection& connect
 			file.Record.MoveSource = record.MoveSource;
 		}
 
-		if (!IsRemovingAction(record.Action))
+		if (item.bHasContent)
 		{
-			CR_TRY_ASSIGN(const String local, workspace.ToLocalPath(record.StreamPath.View()));
-
-			if (!FileExists(local.View()))
-			{
-				return RemoteError(CR_MAKE_ERROR("{} is opened for {} but is missing from disk", record.StreamPath, record.Action));
-			}
-
-			Result<ChunkedContent> chunked =
-				ChunkStoredForm(local.View(), record.Type, connection.GetChunkerSettings(), options.Transfer.pTasks);
-
-			if (!chunked)
-			{
-				return RemoteError(CR_MAKE_ERROR("{} can't be read: {}", record.StreamPath, chunked.error().Message()));
-			}
-
-			file.Record.ContentId = chunked->Id;
-			file.Record.Size = chunked->Size;
-			file.Chunks = std::move(chunked->Chunks);
+			file.Record.ContentId = item.Chunked.Id;
+			file.Record.Size = item.Chunked.Size;
+			file.Chunks = std::move(item.Chunked.Chunks);
 
 			UploadSource& source = sources.EmplaceBack();
-			source.LocalPath = local;
+			source.LocalPath = std::move(item.LocalPath);
 			source.Type = record.Type;
 			source.Chunks = file.Chunks;
 		}
@@ -657,12 +728,6 @@ ClientResult<UnshelveResult> UnshelveFiles(Workspace& workspace, Connection& con
 	ChunkCache own_cache;
 	ChunkCache* cache = options.pCache;
 
-	if (cache == nullptr)
-	{
-		CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
-		cache = &own_cache;
-	}
-
 	UnshelveResult result;
 	result.ShelfChange = options.ShelfChange;
 	result.TargetChange = options.TargetChange;
@@ -799,6 +864,7 @@ ClientResult<UnshelveResult> UnshelveFiles(Workspace& workspace, Connection& con
 			download.ContentId = file.ContentId;
 			download.Size = file.Size;
 			download.Type = file.Opened.Type;
+			download.Type.Flags = download.Type.Flags | EFileTypeFlags::Writable;
 		}
 
 		ClientResult<> placed = [&]() -> ClientResult<> {
@@ -814,6 +880,12 @@ ClientResult<UnshelveResult> UnshelveFiles(Workspace& workspace, Connection& con
 
 			if (!downloads.IsEmpty())
 			{
+				if (cache == nullptr)
+				{
+					CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
+					cache = &own_cache;
+				}
+
 				CR_TRY_ASSIGN(
 					const DownloadStats dl,
 					DownloadFiles(
@@ -821,8 +893,8 @@ ClientResult<UnshelveResult> UnshelveFiles(Workspace& workspace, Connection& con
 						connection,
 						cache,
 						Span<const DownloadFile>(downloads.Data(), downloads.Size()),
-						[&](size_t index, const PlacedFile&) -> Result<> {
-							return MakeWritable(workspace, downloads[index].StreamPath.View());
+						[](size_t, const PlacedFile&) -> Result<> {
+							return {};
 						},
 						options.Transfer));
 				result.Download.FilesPlaced += dl.FilesPlaced;

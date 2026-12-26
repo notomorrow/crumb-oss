@@ -50,13 +50,22 @@ Result<> Chunker::Update(ConstByteView bytes, ChunkCallback on_chunk)
 
 Result<ChunkedContent> Chunker::Finish(ChunkCallback on_chunk)
 {
+	const ContentHash content_id = mContentHasher.Finish();
+
 	if (mPending.Size() != 0 || mContent.Chunks.IsEmpty())
 	{
-		CR_TRY(EmitChunk(mPending.ToByteView(), on_chunk));
+		if (mContent.Chunks.IsEmpty())
+		{
+			CR_TRY(EmitChunkWithHash(mPending.ToByteView(), content_id, on_chunk));
+		}
+		else
+		{
+			CR_TRY(EmitChunk(mPending.ToByteView(), on_chunk));
+		}
 	}
 
 	ChunkedContent content = std::move(mContent);
-	content.Id = mContentHasher.Finish();
+	content.Id = content_id;
 
 	mContent = {};
 	mContentHasher.Reset();
@@ -68,8 +77,13 @@ Result<ChunkedContent> Chunker::Finish(ChunkCallback on_chunk)
 
 Result<> Chunker::EmitChunk(ConstByteView bytes, ChunkCallback on_chunk)
 {
+	return EmitChunkWithHash(bytes, HashContent(bytes), on_chunk);
+}
+
+Result<> Chunker::EmitChunkWithHash(ConstByteView bytes, const ContentHash& hash, ChunkCallback on_chunk)
+{
 	ContentChunk chunk;
-	chunk.Hash = HashContent(bytes);
+	chunk.Hash = hash;
 	chunk.Offset = mContent.Size;
 	chunk.Size = static_cast<uint32>(bytes.Size());
 

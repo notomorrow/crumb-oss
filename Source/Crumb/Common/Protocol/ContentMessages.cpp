@@ -33,6 +33,7 @@ static_assert(
 
 void WriteWireChunkEntries(ByteWriter& writer, Span<const ContentChunk> chunks)
 {
+	writer.Reserve(writer.Size() + sizeof(uint32) + chunks.Size() * kChunkEntryWireSize);
 	writer.Write(static_cast<uint32>(chunks.Size()));
 
 	for (const ContentChunk& chunk : chunks)
@@ -170,6 +171,14 @@ Result<> GetChunkListsRequest::Read(MemoryByteReader& reader)
 
 void GetChunkListsResponse::Write(ByteWriter& writer) const
 {
+	size_t total_size = sizeof(uint32);
+
+	for (const ChunkListPiece& piece : Pieces)
+	{
+		total_size += ChunkListPiece::kMinWireSize + piece.Chunks.Size() * kChunkEntryWireSize;
+	}
+
+	writer.Reserve(writer.Size() + total_size);
 	WriteWireRecords(writer, Pieces);
 }
 
@@ -216,6 +225,14 @@ Result<> HasChunksResponse::Read(MemoryByteReader& reader)
 
 void PutChunksRequest::Write(ByteWriter& writer) const
 {
+	size_t total_size = sizeof(uint32);
+
+	for (const WireChunk& chunk : Chunks)
+	{
+		total_size += chunk.WireSize();
+	}
+
+	writer.Reserve(writer.Size() + total_size);
 	WriteWireRecords(writer, Chunks);
 }
 
@@ -253,6 +270,14 @@ Result<> GetChunksRequest::Read(MemoryByteReader& reader)
 
 void GetChunksResponse::Write(ByteWriter& writer) const
 {
+	size_t total_size = sizeof(uint32);
+
+	for (const WireChunk& chunk : Chunks)
+	{
+		total_size += chunk.WireSize();
+	}
+
+	writer.Reserve(writer.Size() + total_size);
 	WriteWireRecords(writer, Chunks);
 }
 

@@ -17,6 +17,7 @@ namespace CR {
 
 class ChunkStore;
 class Depot;
+class TaskSystem;
 
 CR_DECLARE_ENUM_TYPED(
 	EVerifyIssueKind,
@@ -52,8 +53,15 @@ struct VerifyStats
 
 using VerifyIssueCallback = FunctionRef<void(const VerifyIssue& issue)>;
 
-Result<VerifyStats> VerifyServerRoot(Depot& depot, ChunkStore& store, VerifyIssueCallback on_issue = nullptr);
+Result<VerifyStats> VerifyServerRoot(
+	Depot& depot,
+	ChunkStore& store,
+	VerifyIssueCallback on_issue = nullptr,
+	TaskSystem* tasks = nullptr);
 
-Result<VerifyStats> VerifyServerRoot(StringView root, VerifyIssueCallback on_issue = nullptr);
+Result<VerifyStats> VerifyServerRoot(
+	StringView root,
+	VerifyIssueCallback on_issue = nullptr,
+	TaskSystem* tasks = nullptr);
 
 } // namespace CR

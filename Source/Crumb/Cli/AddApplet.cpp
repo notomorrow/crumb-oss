@@ -36,6 +36,7 @@ Result<void> AddApplet::Run()
 	AddFilesOptions options;
 	options.Paths = Span<const String>(paths.Data(), paths.Size());
 	options.CurrentFolder = current.View();
+	options.pTasks = GetTaskSystem();
 
 	if (!gArgAddType.Get().IsEmpty())
 	{

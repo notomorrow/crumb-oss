@@ -111,6 +111,14 @@ public:
 		Function<void()>* on_signalled,
 		bool owns_executor) override;
 
+	TaskID EnqueueTaskExecutorDeferred(
+		TaskExecutorBase* executor,
+		TaskCompleteNotifier* notifier,
+		Function<void()>* on_signalled,
+		bool owns_executor);
+
+	void WakeAfterEnqueue();
+
 	bool Dequeue(TaskID id) override;
 
 	bool TryTake(TaskID id, ScheduledTask& out_task);

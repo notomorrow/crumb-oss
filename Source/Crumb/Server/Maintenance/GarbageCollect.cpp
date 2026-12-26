@@ -139,26 +139,28 @@ Result<GarbageCollectStats> RunGarbageCollection(Depot& depot, ChunkStore& store
 		}
 
 		{
+			CR_TRY(db.Execute(
+				"CREATE TEMP TABLE IF NOT EXISTS gc_live_contents (Id BLOB PRIMARY KEY) WITHOUT ROWID;"
+				"DELETE FROM gc_live_contents;"
+				"INSERT OR IGNORE INTO gc_live_contents (Id) "
+				"SELECT Content FROM Revisions WHERE Content IS NOT NULL "
+				"UNION "
+				"SELECT Content FROM ShelvedFiles WHERE Content IS NOT NULL "
+				"UNION "
+				"SELECT Content FROM SubmitPlanFiles WHERE Content IS NOT NULL;"));
+
 			CR_TRY_ASSIGN(
 				Statement delete_content_chunks,
-				db.Prepare("DELETE FROM ContentChunks WHERE Content NOT IN ("
-				           "SELECT Content FROM Revisions WHERE Content IS NOT NULL "
-				           "UNION "
-				           "SELECT Content FROM ShelvedFiles WHERE Content IS NOT NULL "
-				           "UNION "
-				           "SELECT Content FROM SubmitPlanFiles WHERE Content IS NOT NULL)"));
+				db.Prepare("DELETE FROM ContentChunks WHERE Content NOT IN (SELECT Id FROM gc_live_contents)"));
 			CR_TRY(delete_content_chunks.Run());
 
 			CR_TRY_ASSIGN(
 				Statement delete_contents,
-				db.Prepare("DELETE FROM Contents WHERE Id NOT IN ("
-				           "SELECT Content FROM Revisions WHERE Content IS NOT NULL "
-				           "UNION "
-				           "SELECT Content FROM ShelvedFiles WHERE Content IS NOT NULL "
-				           "UNION "
-				           "SELECT Content FROM SubmitPlanFiles WHERE Content IS NOT NULL)"));
+				db.Prepare("DELETE FROM Contents WHERE Id NOT IN (SELECT Id FROM gc_live_contents)"));
 			CR_TRY(delete_contents.Run());
 			stats.RemovedContents = static_cast<uint64>(db.GetNumChanges());
+
+			CR_TRY(db.Execute("DROP TABLE IF EXISTS gc_live_contents;"));
 		}
 
 		{
@@ -222,11 +224,7 @@ Result<GarbageCollectStats> RunGarbageCollection(Depot& depot, ChunkStore& store
 	{
 		Array<ContentHash> still_absent;
 		CR_TRY(depot.FindMissingChunks(dead_chunks, still_absent));
-
-		for (const ContentHash& hash : still_absent)
-		{
-			CR_TRY(store.Remove(hash));
-		}
+		CR_TRY(store.RemoveMany(Span<const ContentHash>(still_absent.Data(), still_absent.Size())));
 	}
 
 	CR_TRY_ASSIGN(stats.RemovedTempFiles, store.RemoveStaleTemporaryFiles());

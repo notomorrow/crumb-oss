@@ -52,7 +52,7 @@ Result<> CreateFolders(StringView path);
 
 Result<> CopyFolder(StringView from, StringView to);
 
-Result<> RenameFile(StringView from, StringView to);
+Result<> RenameFile(StringView from, StringView to, bool sync_parent = true);
 
 Result<> MoveWithoutReplacing(StringView from, StringView to);
 
@@ -97,6 +97,8 @@ Result<> ReadFileHeaderAndBody(
 	uint64 header_size,
 	ByteBuffer& out_body,
 	uint64 max_body_size);
+
+Result<> WriteFileBytes(StringView path, ConstByteView first, ConstByteView second = ConstByteView());
 
 Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView second = ConstByteView());
 

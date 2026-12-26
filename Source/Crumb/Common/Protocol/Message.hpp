@@ -37,9 +37,10 @@ template <IsMessage T>
 Result<> SendMessage(FrameStream& stream, uint64 request_id, const T& message, EFrameFlags flags = EFrameFlags::None)
 {
 	ByteWriter writer;
+	writer.Skip(kFrameHeaderSize);
 	message.Write(writer);
 
-	return WriteFrame(stream, T::kType, flags, request_id, writer.View());
+	return WriteFramedWriter(stream, T::kType, flags, request_id, writer);
 }
 
 Result<> SendError(

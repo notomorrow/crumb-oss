@@ -31,6 +31,8 @@ Result<EncodedChunk> EncodeChunk(ConstByteView bytes);
 
 Result<ByteBuffer> DecodeChunk(EChunkCodec codec, ConstByteView encoded, uint32 size, const ContentHash& hash);
 
+Result<ByteBuffer> DecodeChunkUnchecked(EChunkCodec codec, ConstByteView encoded, uint32 size);
+
 Result<> VerifyChunk(EChunkCodec codec, ConstByteView encoded, uint32 size, const ContentHash& hash);
 
 } // namespace CR

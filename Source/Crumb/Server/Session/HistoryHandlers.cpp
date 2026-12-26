@@ -181,6 +181,8 @@ DepotResult<> HandleListFiles(ServerSession& session, const Frame& request)
 	CR_TRY_ASSIGN(const ChangeId change, ResolveChange(depot, list.Change));
 
 	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const bool unrestricted_read = permissions.HasUnrestrictedRead(stream.Root.View());
+	const String folded_root = unrestricted_read ? String() : FoldPathCase(stream.Root.View());
 
 	ListFilesResponse response;
 	response.Change = change;
@@ -191,7 +193,7 @@ DepotResult<> HandleListFiles(ServerSession& session, const Frame& request)
 		change,
 		filter.MakeFilter(),
 		[&](const DepotRevision& revision) -> Result<> {
-			if (!permissions.MayList(stream.Root.View(), revision.Path.View()))
+			if (!unrestricted_read && !permissions.MayListWithFoldedRoot(folded_root.View(), revision.Path.View()))
 			{
 				return {};
 			}
@@ -213,6 +215,8 @@ DepotResult<> HandleListChangedFiles(ServerSession& session, const Frame& reques
 	CR_TRY_ASSIGN(const ChangeId to, ResolveChange(depot, list.ToChange));
 
 	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const bool unrestricted_read = permissions.HasUnrestrictedRead(stream.Root.View());
+	const String folded_root = unrestricted_read ? String() : FoldPathCase(stream.Root.View());
 
 	ListChangedFilesResponse response;
 	response.ToChange = to;
@@ -225,7 +229,7 @@ DepotResult<> HandleListChangedFiles(ServerSession& session, const Frame& reques
 		filter.MakeFilter(),
 		EDepotFileOrder::ByFoldedPath,
 		[&](const DepotRevision& revision) -> Result<> {
-			if (!permissions.MayList(stream.Root.View(), revision.Path.View()))
+			if (!unrestricted_read && !permissions.MayListWithFoldedRoot(folded_root.View(), revision.Path.View()))
 			{
 				return {};
 			}
@@ -252,6 +256,7 @@ DepotResult<> HandleListChanges(ServerSession& session, const Frame& request)
 
 	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
 	const bool check_change_files = !permissions.HasUnrestrictedRead(stream.Root.View());
+	const String folded_root = check_change_files ? FoldPathCase(stream.Root.View()) : String();
 
 	Optional<ChangeId> before;
 
@@ -300,32 +305,22 @@ DepotResult<> HandleListChanges(ServerSession& session, const Frame& request)
 
 			if (check_change_files)
 			{
-				bool has_readable = false;
-				CR_TRY(depot.DescribeChange(change.Id, [&](const DepotRevision& revision) -> Result<> {
-					if (has_readable)
-					{
-						return {};
-					}
+				CR_TRY_ASSIGN(
+					const bool has_readable,
+					depot.ChangeHasMatchingFile(change.Id, [&](StringView, StringView folded) {
+						bool pattern_matches = filter.Patterns.IsEmpty();
 
-					const String folded = FoldPathCase(revision.Path.View());
-					bool pattern_matches = filter.Patterns.IsEmpty();
-
-					for (const PathPattern& pattern : filter.Patterns)
-					{
-						if (pattern.MatchesFolded(folded.View()))
+						for (const PathPattern& pattern : filter.Patterns)
 						{
-							pattern_matches = true;
-							break;
+							if (pattern.MatchesFolded(folded))
+							{
+								pattern_matches = true;
+								break;
+							}
 						}
-					}
 
-					if (pattern_matches && permissions.MayList(stream.Root.View(), revision.Path.View()))
-					{
-						has_readable = true;
-					}
-
-					return {};
-				}));
+						return pattern_matches && permissions.MayListFolded(folded_root.View(), folded);
+					}));
 
 				if (!has_readable)
 				{
@@ -361,6 +356,8 @@ DepotResult<> HandleDescribeChange(ServerSession& session, const Frame& request)
 	CR_TRY_ASSIGN(const DepotChange change, depot.DescribeChangeHeader(describe.Change));
 
 	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const bool unrestricted_read = permissions.HasUnrestrictedRead(change.StreamRoot.View());
+	const String folded_root = unrestricted_read ? String() : FoldPathCase(change.StreamRoot.View());
 
 	DescribeChangeResponse response;
 	response.Change = MakeChangeRecord(change, 0);
@@ -370,7 +367,7 @@ DepotResult<> HandleDescribeChange(ServerSession& session, const Frame& request)
 	CR_TRY(depot.DescribeChange(describe.Change, [&](const DepotRevision& revision) -> Result<> {
 		++total_files;
 
-		if (!permissions.MayList(change.StreamRoot.View(), revision.Path.View()))
+		if (!unrestricted_read && !permissions.MayListWithFoldedRoot(folded_root.View(), revision.Path.View()))
 		{
 			return {};
 		}
@@ -488,10 +485,16 @@ DepotResult<> HandleResolveRevisions(ServerSession& session, const Frame& reques
 	Depot& depot = session.GetDepot();
 	CR_TRY_ASSIGN(const DepotStream stream, depot.FindStream(resolve.Stream.View()));
 	CR_TRY_ASSIGN(const ChangeId latest, depot.GetLatestChange());
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const String folded_root = FoldPathCase(stream.Root.View());
 
 	for (const RevisionQuery& query : resolve.Queries)
 	{
-		CR_TRY(CheckPathAccess(session, stream.Root.View(), query.StreamPath.View(), EPathAccess::Read));
+		CR_TRY(permissions.CheckWithFoldedRoot(
+			stream.Root.View(),
+			folded_root.View(),
+			query.StreamPath.View(),
+			EPathAccess::Read));
 
 		if (query.Number == 0 && query.AtChange != kHeadChange && query.AtChange > latest)
 		{

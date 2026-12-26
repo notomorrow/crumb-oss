@@ -5,9 +5,11 @@
 
 #include <Crumb/Common/Database/Database.hpp>
 
+#include <Core/Characters.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/Utilities/UUID.hpp>
+#include <Crumb/Common/Database/DatabaseStatementCache.hpp>
 
 #include <sqlite3.h>
 
@@ -21,10 +23,31 @@ namespace {
 constexpr int32 kBackupBusyRetries = 500;
 constexpr int32 kBackupBusySleepMs = 10;
 
+bool IsCacheableSql(StringView sql)
+{
+	const StringView trimmed = sql.Trimmed();
+
+	if (trimmed.Size() < 4)
+	{
+		return false;
+	}
+
+	const auto starts_with = [&](StringView keyword) {
+		return trimmed.Size() > keyword.Size() &&
+		       EqualsIgnoreAsciiCase(trimmed.Substring(0, keyword.Size()), keyword) &&
+		       (trimmed[keyword.Size()] == ' ' || trimmed[keyword.Size()] == '\t' || trimmed[keyword.Size()] == '\n' ||
+		        trimmed[keyword.Size()] == '(');
+	};
+
+	return starts_with("SELECT") || starts_with("INSERT") || starts_with("UPDATE") || starts_with("DELETE") ||
+	       starts_with("WITH");
+}
+
 } // namespace
 
 Database::Database(Database&& other) noexcept
 	: mpHandle(std::exchange(other.mpHandle, nullptr)),
+	  mpStatementCache(std::exchange(other.mpStatementCache, nullptr)),
 	  mPath(std::move(other.mPath)),
 	  mbReadOnly(std::exchange(other.mbReadOnly, false))
 {
@@ -36,6 +59,7 @@ Database& Database::operator=(Database&& other) noexcept
 	{
 		Close();
 		mpHandle = std::exchange(other.mpHandle, nullptr);
+		mpStatementCache = std::exchange(other.mpStatementCache, nullptr);
 		mPath = std::move(other.mPath);
 		mbReadOnly = std::exchange(other.mbReadOnly, false);
 	}
@@ -75,6 +99,7 @@ Result<Database> Database::Open(StringView path, EDatabaseOpenFlags flags)
 		return CR_MAKE_ERROR("Can't open the database {}: {}", path, message);
 	}
 
+	database.mpStatementCache = new DatabaseStatementCache();
 	CR_TRY(database.Configure());
 
 	return database;
@@ -96,13 +121,20 @@ Result<> Database::Configure()
 		}
 	}
 
-	CR_TRY(Execute("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;"));
+	CR_TRY(Execute("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;"));
 
 	return {};
 }
 
 void Database::Close()
 {
+	if (mpStatementCache != nullptr)
+	{
+		mpStatementCache->ClearAndDeactivate();
+		mpStatementCache->Release();
+		mpStatementCache = nullptr;
+	}
+
 	if (mpHandle != nullptr)
 	{
 		(void)sqlite3_close_v2(mpHandle);
@@ -112,6 +144,11 @@ void Database::Close()
 
 Result<> Database::Execute(StringView sql)
 {
+	if (mpStatementCache != nullptr)
+	{
+		mpStatementCache->Clear();
+	}
+
 	const String text(sql);
 	char* message = nullptr;
 	const int32 code = sqlite3_exec(mpHandle, text.CStr(), nullptr, nullptr, &message);
@@ -134,6 +171,18 @@ Result<Statement> Database::Prepare(StringView sql)
 		return CR_MAKE_ERROR("The SQL is too long to prepare: {}", sql.Substring(0, 64));
 	}
 
+	const bool cacheable = mpStatementCache != nullptr && IsCacheableSql(sql);
+
+	if (cacheable)
+	{
+		String cached_sql;
+
+		if (sqlite3_stmt* cached = mpStatementCache->Take(sql, cached_sql); cached != nullptr)
+		{
+			return Statement(cached, mpHandle, mpStatementCache, std::move(cached_sql));
+		}
+	}
+
 	sqlite3_stmt* handle = nullptr;
 	const char* tail = nullptr;
 	const int32 code = sqlite3_prepare_v2(mpHandle, sql.Data(), static_cast<int32>(sql.Size()), &handle, &tail);
@@ -150,7 +199,6 @@ Result<Statement> Database::Prepare(StringView sql)
 		return CR_MAKE_ERROR("There is no statement in SQL: {}", sql);
 	}
 
-	Statement statement(handle, mpHandle);
 	const char* const end = sql.Data() + sql.Size();
 
 	while (tail < end)
@@ -163,6 +211,8 @@ Result<Statement> Database::Prepare(StringView sql)
 
 		if (extra_code != SQLITE_OK || extra != nullptr)
 		{
+			(void)sqlite3_finalize(handle);
+
 			return CR_MAKE_ERROR("Only one statement can be prepared at a time in SQL: {}", sql);
 		}
 
@@ -174,7 +224,7 @@ Result<Statement> Database::Prepare(StringView sql)
 		tail = next_tail;
 	}
 
-	return statement;
+	return Statement(handle, mpHandle, cacheable ? mpStatementCache : nullptr, cacheable ? String(sql) : String());
 }
 
 int64 Database::GetLastInsertRowId() const

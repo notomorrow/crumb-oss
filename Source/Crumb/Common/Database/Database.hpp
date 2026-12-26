@@ -18,6 +18,8 @@ struct sqlite3;
 
 namespace CR {
 
+class DatabaseStatementCache;
+
 CR_DECLARE_FLAGS(EDatabaseOpenFlags, None = 0x0, ReadOnly = 0x1, Create = 0x2);
 
 class Database
@@ -65,6 +67,7 @@ private:
 
 private:
 	sqlite3* mpHandle = nullptr;
+	DatabaseStatementCache* mpStatementCache = nullptr;
 	String mPath;
 	bool mbReadOnly = false;
 };

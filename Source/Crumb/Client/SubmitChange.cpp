@@ -9,6 +9,7 @@
 #include <Core/IO/FileSystem.hpp>
 #include <Core/IO/Path.hpp>
 #include <Core/Memory/ByteBuffer.hpp>
+#include <Core/Threads/TaskSystem.hpp>
 #include <Crumb/Client/Connection.hpp>
 #include <Crumb/Client/History.hpp>
 #include <Crumb/Client/PendingChanges.hpp>
@@ -27,6 +28,7 @@ namespace CR {
 namespace {
 
 constexpr size_t kMaxNamedRefusedFiles = 10;
+constexpr uint64 kLargeChunkFileBytes = 4 * kMiB;
 
 String GetSubmitKeyPath(const Workspace& workspace)
 {
@@ -118,22 +120,28 @@ bool HasOwnBase(const OpenedRow& row)
 	}
 }
 
-void ScheduleKnownResolves(Workspace& workspace, Connection& connection, Span<const OpenedRow> rows)
+void ScheduleKnownResolves(
+	Workspace& workspace,
+	Connection& connection,
+	Span<const OpenedRow> rows,
+	Span<const Optional<HaveRow>> have_rows)
 {
 	ScheduleResolveRequest request;
 
-	for (const OpenedRow& row : rows)
+	for (size_t index = 0; index < rows.Size(); ++index)
 	{
+		const OpenedRow& row = rows[index];
+
 		if (!HasOwnBase(row))
 		{
 			continue;
 		}
 
-		Result<Optional<HaveRow>> have = workspace.GetHaveList().Find(row.Path.View());
+		const Optional<HaveRow>& have = have_rows[index];
 
-		if (have && have->HasValue() && (*have)->Change > row.BaseChange)
+		if (have.HasValue() && have->Change > row.BaseChange)
 		{
-			request.Files.PushBack(ScheduleResolveEntry{row.Path, (*have)->Change});
+			request.Files.PushBack(ScheduleResolveEntry{row.Path, have->Change});
 		}
 	}
 
@@ -489,34 +497,109 @@ ClientResult<SubmitChangeResult> SubmitChange(Workspace& workspace, Connection& 
 	Array<UploadSource> sources;
 	Array<OpenedRow> unchanged;
 
-	for (const OpenedRow& row : opened)
+	struct PreparedSubmitFile
 	{
-		SubmitCandidate candidate;
-		candidate.Opened = row;
-		CR_TRY_ASSIGN(candidate.Have, workspace.GetHaveList().Find(row.Path.View()));
-		SubmitFile file;
-		file.Record = MakeSubmitFileRecord(row);
-		String local;
+		String LocalPath;
+		Optional<HaveRow> Have;
+		ChunkedContent Chunked;
+		Optional<Error> ChunkError;
+		bool bHasContent = false;
+	};
+
+	Array<PreparedSubmitFile> prepared;
+	prepared.Resize(opened.Size());
+	Array<uint32> small_indices;
+	Array<uint32> large_indices;
+
+	for (uint32 index = 0; index < opened.Size(); ++index)
+	{
+		const OpenedRow& row = opened[index];
+		CR_TRY_ASSIGN(prepared[index].Have, workspace.GetHaveList().Find(row.Path.View()));
 
 		if (!IsRemovingAction(row.Action))
 		{
-			CR_TRY_ASSIGN(local, workspace.ToLocalPath(row.Path.View()));
+			CR_TRY_ASSIGN(prepared[index].LocalPath, workspace.ToLocalPath(row.Path.View()));
 
-			if (!FileExists(local.View()))
+			if (!FileExists(prepared[index].LocalPath.View()))
 			{
 				return RemoteError(CR_MAKE_ERROR("{} is opened for {} but is missing from disk", row.Path, row.Action));
 			}
 
-			Result<ChunkedContent> chunked = ChunkStoredForm(local.View(), row.Type, connection.GetChunkerSettings(), options.Transfer.pTasks);
+			prepared[index].bHasContent = true;
+			const Result<uint64> file_size = GetFileSize(prepared[index].LocalPath.View());
 
-			if (!chunked)
+			if (file_size && *file_size >= kLargeChunkFileBytes)
 			{
-				return RemoteError(CR_MAKE_ERROR("{} can't be read: {}", row.Path, chunked.error().Message()));
+				large_indices.PushBack(index);
 			}
+			else
+			{
+				small_indices.PushBack(index);
+			}
+		}
+	}
 
-			file.Record.ContentId = chunked->Id;
-			file.Record.Size = chunked->Size;
-			file.Chunks = std::move(chunked->Chunks);
+	const ChunkerSettings& chunker_settings = connection.GetChunkerSettings();
+	TaskSystem* tasks = options.Transfer.pTasks;
+
+	auto chunk_index = [&](uint32 index, TaskSystem* inner_tasks) {
+		Result<ChunkedContent> chunked =
+			ChunkStoredForm(prepared[index].LocalPath.View(), opened[index].Type, chunker_settings, inner_tasks);
+
+		if (chunked)
+		{
+			prepared[index].Chunked = std::move(*chunked);
+		}
+		else
+		{
+			prepared[index].ChunkError = std::move(chunked.error());
+		}
+	};
+
+	if (tasks != nullptr && tasks->IsRunning() && small_indices.Size() >= 2)
+	{
+		tasks->ParallelForEach(static_cast<uint32>(small_indices.Size()), [&](uint32 pos) {
+			chunk_index(small_indices[pos], nullptr);
+		});
+	}
+	else
+	{
+		for (const uint32 index : small_indices)
+		{
+			chunk_index(index, tasks);
+		}
+	}
+
+	for (const uint32 index : large_indices)
+	{
+		chunk_index(index, tasks);
+	}
+
+	Array<Optional<HaveRow>> have_rows;
+	have_rows.Reserve(opened.Size());
+
+	for (size_t index = 0; index < opened.Size(); ++index)
+	{
+		const OpenedRow& row = opened[index];
+		PreparedSubmitFile& item = prepared[index];
+		have_rows.PushBack(item.Have);
+
+		if (item.ChunkError.HasValue())
+		{
+			return RemoteError(CR_MAKE_ERROR("{} can't be read: {}", row.Path, item.ChunkError->Message()));
+		}
+
+		SubmitCandidate candidate;
+		candidate.Opened = row;
+		candidate.Have = item.Have;
+		SubmitFile file;
+		file.Record = MakeSubmitFileRecord(row);
+
+		if (item.bHasContent)
+		{
+			file.Record.ContentId = item.Chunked.Id;
+			file.Record.Size = item.Chunked.Size;
+			file.Chunks = std::move(item.Chunked.Chunks);
 			candidate.LocalId = file.Record.ContentId;
 		}
 
@@ -533,10 +616,10 @@ ClientResult<SubmitChangeResult> SubmitChange(Workspace& workspace, Connection& 
 		submitted.ContentId = file.Record.ContentId;
 		submitted.Size = file.Record.Size;
 
-		if (!IsRemovingAction(row.Action))
+		if (item.bHasContent)
 		{
 			UploadSource& source = sources.EmplaceBack();
-			source.LocalPath = local;
+			source.LocalPath = std::move(item.LocalPath);
 			source.Type = row.Type;
 			source.Chunks = file.Chunks;
 		}
@@ -558,7 +641,11 @@ ClientResult<SubmitChangeResult> SubmitChange(Workspace& workspace, Connection& 
 			result.Unchanged.Size())));
 	}
 
-	ScheduleKnownResolves(workspace, connection, Span<const OpenedRow>(opened.Data(), opened.Size()));
+	ScheduleKnownResolves(
+		workspace,
+		connection,
+		Span<const OpenedRow>(opened.Data(), opened.Size()),
+		Span<const Optional<HaveRow>>(have_rows.Data(), have_rows.Size()));
 
 	if (plan.Description.View().Trimmed().IsEmpty())
 	{

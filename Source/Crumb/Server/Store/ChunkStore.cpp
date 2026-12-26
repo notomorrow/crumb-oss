@@ -5,10 +5,12 @@
 
 #include <Crumb/Server/Store/ChunkStore.hpp>
 
+#include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/IO/Path.hpp>
 #include <Core/Memory/Memory.hpp>
+#include <Core/Threads/TaskSystem.hpp>
 #include <Core/Utilities/UUID.hpp>
 #include <Crumb/Common/Content/ContentHasher.hpp>
 #include <Crumb/Common/Database/DatabaseSchema.hpp>
@@ -112,7 +114,10 @@ struct SmallChunkRow
 	ByteBuffer Bytes;
 };
 
-Result<> ForEachSmallRow(DatabasePool& pool, bool with_bytes, FunctionRef<Result<>(const SmallChunkRow& row)> on_row)
+Result<> ForEachSmallPage(
+	DatabasePool& pool,
+	bool with_bytes,
+	FunctionRef<Result<>(Span<const SmallChunkRow> rows)> on_page)
 {
 	Array<SmallChunkRow> page;
 	ByteBuffer last_key;
@@ -163,9 +168,9 @@ Result<> ForEachSmallRow(DatabasePool& pool, bool with_bytes, FunctionRef<Result
 			}
 		}
 
-		for (const SmallChunkRow& row : page)
+		if (!page.IsEmpty())
 		{
-			CR_TRY(on_row(row));
+			CR_TRY(on_page(Span<const SmallChunkRow>(page.Data(), page.Size())));
 		}
 
 		if (page.Size() < static_cast<size_t>(kSmallRowsPerPage))
@@ -175,6 +180,18 @@ Result<> ForEachSmallRow(DatabasePool& pool, bool with_bytes, FunctionRef<Result
 
 		first_page = false;
 	}
+}
+
+Result<> ForEachSmallRow(DatabasePool& pool, bool with_bytes, FunctionRef<Result<>(const SmallChunkRow& row)> on_row)
+{
+	return ForEachSmallPage(pool, with_bytes, [&](Span<const SmallChunkRow> page) -> Result<> {
+		for (const SmallChunkRow& row : page)
+		{
+			CR_TRY(on_row(row));
+		}
+
+		return {};
+	});
 }
 
 Result<> CheckStoredFields(int64 codec, int64 size)
@@ -229,6 +246,11 @@ Result<> ChunkStore::Open(StringView folder, uint32 reader_count)
 		return setup;
 	}
 
+	for (std::atomic<uint64>& word : mCreatedLooseDirs)
+	{
+		word.store(0, std::memory_order_relaxed);
+	}
+
 	const uint32 first_folder = static_cast<uint32>(UUID().Data0 % 65536);
 	(void)RemoveStaleTemporaryFilesIn(first_folder, kStaleSweepFoldersPerOpen, kStaleTemporarySeconds);
 
@@ -238,6 +260,30 @@ Result<> ChunkStore::Open(StringView folder, uint32 reader_count)
 void ChunkStore::Close()
 {
 	mPool.Close();
+
+	for (std::atomic<uint64>& word : mCreatedLooseDirs)
+	{
+		word.store(0, std::memory_order_relaxed);
+	}
+}
+
+bool ChunkStore::IsLooseDirKnown(const ContentHash& hash) const
+{
+	const uint32 dir = (static_cast<uint32>(hash.Bytes[0]) << 8) | static_cast<uint32>(hash.Bytes[1]);
+
+	return (mCreatedLooseDirs[dir >> 6].load(std::memory_order_relaxed) & (uint64(1) << (dir & 63))) != 0;
+}
+
+void ChunkStore::MarkLooseDirKnown(const ContentHash& hash)
+{
+	const uint32 dir = (static_cast<uint32>(hash.Bytes[0]) << 8) | static_cast<uint32>(hash.Bytes[1]);
+	mCreatedLooseDirs[dir >> 6].fetch_or(uint64(1) << (dir & 63), std::memory_order_relaxed);
+}
+
+void ChunkStore::ClearLooseDirKnown(const ContentHash& hash)
+{
+	const uint32 dir = (static_cast<uint32>(hash.Bytes[0]) << 8) | static_cast<uint32>(hash.Bytes[1]);
+	mCreatedLooseDirs[dir >> 6].fetch_and(~(uint64(1) << (dir & 63)), std::memory_order_relaxed);
 }
 
 String ChunkStore::GetLoosePath(const ContentHash& hash) const
@@ -319,29 +365,108 @@ Result<bool> ChunkStore::Put(const ContentHash& hash, EChunkCodec codec, ConstBy
 	return PutLoose(hash, codec, encoded, size);
 }
 
-Result<> ChunkStore::PutMany(Span<const ChunkToPut> chunks, Array<bool>& out_written)
+Result<> ChunkStore::PutMany(Span<const ChunkToPut> chunks, Array<bool>& out_written, TaskSystem* tasks)
 {
 	out_written.Clear();
 	out_written.Resize(chunks.Size(), false);
 
-	for (const ChunkToPut& chunk : chunks)
+	if (chunks.IsEmpty())
 	{
-		CR_TRY(CheckChunkToPut(chunk.Hash, chunk.Codec, chunk.Encoded, chunk.Size));
+		return {};
+	}
+
+	const bool use_tasks = tasks != nullptr && tasks->IsRunning();
+
+	if (use_tasks && chunks.Size() >= 2)
+	{
+		Array<Result<>> checks;
+		checks.Resize(chunks.Size());
+		tasks->ParallelForEach(static_cast<uint32>(chunks.Size()), [&](uint32 index) {
+			const ChunkToPut& chunk = chunks[index];
+			checks[index] = CheckChunkToPut(chunk.Hash, chunk.Codec, chunk.Encoded, chunk.Size);
+		});
+
+		for (Result<>& check : checks)
+		{
+			CR_TRY(check);
+		}
+	}
+	else
+	{
+		for (const ChunkToPut& chunk : chunks)
+		{
+			CR_TRY(CheckChunkToPut(chunk.Hash, chunk.Codec, chunk.Encoded, chunk.Size));
+		}
 	}
 
 	Array<size_t> small_indices;
+	Array<size_t> loose_indices;
+	HashSet<ContentHash> batch_seen;
 
 	for (size_t index = 0; index < chunks.Size(); ++index)
 	{
 		const ChunkToPut& chunk = chunks[index];
 
+		if (!batch_seen.Insert(chunk.Hash))
+		{
+			continue;
+		}
+
 		if (chunk.Encoded.Size() >= kSmallChunkLimit)
 		{
-			CR_TRY_ASSIGN(out_written[index], PutLoose(chunk.Hash, chunk.Codec, chunk.Encoded, chunk.Size));
+			loose_indices.PushBack(index);
 		}
 		else if (!FileExists(GetLoosePath(chunk.Hash).View()))
 		{
 			small_indices.PushBack(index);
+		}
+	}
+
+	if (!loose_indices.IsEmpty())
+	{
+		Array<size_t> missing_in_small;
+		missing_in_small.Reserve(loose_indices.Size());
+
+		{
+			DatabasePool::ReaderAccess reader = mPool.AcquireReader();
+			CR_TRY_ASSIGN(Statement statement, reader->Prepare("SELECT 1 FROM SmallChunks WHERE Hash = ?1"));
+
+			for (const size_t index : loose_indices)
+			{
+				statement.Reset();
+				CR_TRY(statement.BindBlob(1, HashBytes(chunks[index].Hash)));
+				CR_TRY_ASSIGN(const bool small, statement.Step());
+
+				if (!small)
+				{
+					missing_in_small.PushBack(index);
+				}
+			}
+		}
+
+		if (use_tasks && missing_in_small.Size() >= 2)
+		{
+			Array<Result<bool>> loose_results;
+			loose_results.Resize(missing_in_small.Size(), false);
+
+			tasks->ParallelForEach(static_cast<uint32>(missing_in_small.Size()), [&](uint32 pos) {
+				const ChunkToPut& chunk = chunks[missing_in_small[pos]];
+				loose_results[pos] = PutLoose(chunk.Hash, chunk.Codec, chunk.Encoded, chunk.Size, false);
+			});
+
+			for (size_t pos = 0; pos < missing_in_small.Size(); ++pos)
+			{
+				CR_TRY(loose_results[pos]);
+				out_written[missing_in_small[pos]] = *loose_results[pos];
+			}
+		}
+		else
+		{
+			for (const size_t index : missing_in_small)
+			{
+				const ChunkToPut& chunk = chunks[index];
+				CR_TRY_ASSIGN(out_written[index], PutLoose(chunk.Hash, chunk.Codec, chunk.Encoded, chunk.Size, false));
+			}
 		}
 	}
 
@@ -395,8 +520,14 @@ Result<bool> ChunkStore::PutSmall(const ContentHash& hash, EChunkCodec codec, Co
 	return writer->GetNumChanges() == 1;
 }
 
-Result<bool> ChunkStore::PutLoose(const ContentHash& hash, EChunkCodec codec, ConstByteView encoded, uint32 size)
+Result<bool> ChunkStore::PutLoose(
+	const ContentHash& hash,
+	EChunkCodec codec,
+	ConstByteView encoded,
+	uint32 size,
+	bool check_small)
 {
+	if (check_small)
 	{
 		DatabasePool::ReaderAccess reader = mPool.AcquireReader();
 		CR_TRY_ASSIGN(const bool small, HasSmall(reader.Get(), hash));
@@ -416,16 +547,36 @@ Result<bool> ChunkStore::PutLoose(const ContentHash& hash, EChunkCodec codec, Co
 
 	const StringView folder = FolderOf(path.View());
 
-	if (!FolderExists(folder))
+	if (!IsLooseDirKnown(hash))
 	{
-		CR_TRY(CreateFolders(folder));
-		CR_TRY(SyncFolder(FolderOf(folder)));
-		CR_TRY(SyncFolder(mFolder.View()));
+		if (!FolderExists(folder))
+		{
+			CR_TRY(CreateFolders(folder));
+			CR_TRY(SyncFolder(FolderOf(folder)));
+			CR_TRY(SyncFolder(mFolder.View()));
+		}
+
+		MarkLooseDirKnown(hash);
 	}
 
 	const String temporary_path = Format("{}.{}{}", path, UUID().ToString(), kTemporarySuffix);
+	Result<> written = WriteLooseChunkFile(temporary_path.View(), codec, size, encoded);
 
-	if (Result<> written = WriteLooseChunkFile(temporary_path.View(), codec, size, encoded); !written.has_value())
+	if (!written.has_value())
+	{
+		ClearLooseDirKnown(hash);
+
+		if (!FolderExists(folder))
+		{
+			CR_TRY(CreateFolders(folder));
+			CR_TRY(SyncFolder(FolderOf(folder)));
+			CR_TRY(SyncFolder(mFolder.View()));
+			MarkLooseDirKnown(hash);
+			written = WriteLooseChunkFile(temporary_path.View(), codec, size, encoded);
+		}
+	}
+
+	if (!written.has_value())
 	{
 		(void)RemoveFile(temporary_path.View());
 
@@ -474,24 +625,23 @@ Result<Optional<StoredChunk>> ChunkStore::Get(const ContentHash& hash)
 	}
 
 	const String path = GetLoosePath(hash);
+	CR_TRY_ASSIGN(Optional<LooseChunkContents> contents, TryReadLooseChunkFile(path.View(), kMaxChunkSize));
 
-	if (!FileExists(path.View()))
+	if (!contents.HasValue())
 	{
 		return Optional<StoredChunk>();
 	}
 
-	CR_TRY_ASSIGN(LooseChunkContents contents, ReadLooseChunkFile(path.View(), kMaxChunkSize));
-
-	if (Result<> checked = CheckStoredFields(static_cast<int64>(contents.Header.Codec), contents.Header.Size);
+	if (Result<> checked = CheckStoredFields(static_cast<int64>(contents->Header.Codec), contents->Header.Size);
 	    !checked.has_value())
 	{
 		return CR_MAKE_ERROR("The chunk {} is damaged in the store: {}", hash, checked.error().Message());
 	}
 
 	StoredChunk chunk;
-	chunk.Codec = contents.Header.Codec;
-	chunk.Size = contents.Header.Size;
-	chunk.Bytes = std::move(contents.Payload);
+	chunk.Codec = contents->Header.Codec;
+	chunk.Size = contents->Header.Size;
+	chunk.Bytes = std::move(contents->Payload);
 
 	return Optional<StoredChunk>(std::move(chunk));
 }
@@ -590,6 +740,30 @@ Result<Optional<ByteBuffer>> ChunkStore::GetDecoded(const ContentHash& hash)
 	return Optional<ByteBuffer>(std::move(decoded));
 }
 
+Result<Optional<ByteBuffer>> ChunkStore::GetDecodedUnchecked(const ContentHash& hash)
+{
+	CR_TRY_ASSIGN(Optional<StoredChunk> chunk, Get(hash));
+
+	if (!chunk.HasValue())
+	{
+		return Optional<ByteBuffer>();
+	}
+
+	if (chunk->Codec == EChunkCodec::None)
+	{
+		if (chunk->Bytes.Size() != chunk->Size)
+		{
+			return CR_MAKE_ERROR("A raw chunk holds {} bytes where {} were expected", chunk->Bytes.Size(), chunk->Size);
+		}
+
+		return Optional<ByteBuffer>(std::move(chunk->Bytes));
+	}
+
+	CR_TRY_ASSIGN(ByteBuffer decoded, DecodeChunkUnchecked(chunk->Codec, chunk->Bytes.ToByteView(), chunk->Size));
+
+	return Optional<ByteBuffer>(std::move(decoded));
+}
+
 Result<bool> ChunkStore::Remove(const ContentHash& hash)
 {
 	bool removed = false;
@@ -605,6 +779,52 @@ Result<bool> ChunkStore::Remove(const ContentHash& hash)
 	if (RemoveFile(GetLoosePath(hash).View()))
 	{
 		removed = true;
+	}
+
+	return removed;
+}
+
+Result<uint64> ChunkStore::RemoveMany(Span<const ContentHash> hashes)
+{
+	if (hashes.IsEmpty())
+	{
+		return uint64(0);
+	}
+
+	uint64 removed = 0;
+	Array<ContentHash> maybe_loose;
+	maybe_loose.Reserve(hashes.Size());
+
+	{
+		DatabasePool::WriterAccess writer = mPool.AcquireWriter();
+		CR_TRY_ASSIGN(Transaction transaction, Transaction::Begin(writer.Get()));
+		CR_TRY_ASSIGN(Statement statement, writer->Prepare("DELETE FROM SmallChunks WHERE Hash = ?1"));
+
+		for (const ContentHash& hash : hashes)
+		{
+			statement.Reset();
+			CR_TRY(statement.BindBlob(1, HashBytes(hash)));
+			CR_TRY(statement.Run());
+
+			if (writer->GetNumChanges() != 0)
+			{
+				++removed;
+			}
+			else
+			{
+				maybe_loose.PushBack(hash);
+			}
+		}
+
+		CR_TRY(transaction.Commit());
+	}
+
+	for (const ContentHash& hash : maybe_loose)
+	{
+		if (RemoveFile(GetLoosePath(hash).View()))
+		{
+			++removed;
+		}
 	}
 
 	return removed;
@@ -676,11 +896,15 @@ Result<> ChunkStore::ForEachChunk(StoredChunkCallback on_chunk)
 	});
 }
 
-Result<ChunkStoreVerifyStats> ChunkStore::Verify(BadChunkCallback on_bad)
+Result<ChunkStoreVerifyStats> ChunkStore::Verify(
+	BadChunkCallback on_bad,
+	TaskSystem* tasks,
+	FunctionRef<void(const ContentHash&)> on_valid)
 {
 	ChunkStoreVerifyStats stats;
+	const bool use_tasks = tasks != nullptr && tasks->IsRunning();
 
-	const auto check = [&](const StoredChunkInfo& chunk, Result<> checked) {
+	const auto check = [&](const StoredChunkInfo& chunk, const Result<>& checked, bool valid_hash) {
 		++stats.NumChunks;
 		stats.StoredBytes += chunk.StoredSize;
 
@@ -689,51 +913,124 @@ Result<ChunkStoreVerifyStats> ChunkStore::Verify(BadChunkCallback on_bad)
 			++stats.NumBad;
 			on_bad(chunk, checked.error());
 		}
+		else if (on_valid && valid_hash)
+		{
+			on_valid(chunk.Hash);
+		}
 	};
 
-	CR_TRY(ForEachSmallRow(mPool, true, [&](const SmallChunkRow& row) -> Result<> {
-		StoredChunkInfo chunk;
-		chunk.Hash = row.Hash.GetOr(ContentHash{});
-		chunk.StoredSize = row.StoredSize;
-		chunk.Location = EChunkLocation::Small;
+	const auto verify_small_row = [](const SmallChunkRow& row) -> Result<> {
+		if (!row.Hash.HasValue())
+		{
+			return CR_MAKE_ERROR("The row's hash is {} bytes long", row.HashSize);
+		}
 
-		const auto decode = [&]() -> Result<> {
-			if (!row.Hash.HasValue())
+		CR_TRY(CheckStoredFields(row.Codec, row.Size));
+
+		return VerifyChunk(
+			static_cast<EChunkCodec>(row.Codec),
+			row.Bytes.ToByteView(),
+			static_cast<uint32>(row.Size),
+			*row.Hash);
+	};
+
+	CR_TRY(ForEachSmallPage(mPool, true, [&](Span<const SmallChunkRow> page) -> Result<> {
+		if (use_tasks && page.Size() >= 2)
+		{
+			Array<Result<>> results;
+			results.Resize(page.Size());
+			tasks->ParallelForEach(static_cast<uint32>(page.Size()), [&](uint32 index) {
+				results[index] = verify_small_row(page[index]);
+			});
+
+			for (size_t index = 0; index < page.Size(); ++index)
 			{
-				return CR_MAKE_ERROR("The row's hash is {} bytes long", row.HashSize);
+				const SmallChunkRow& row = page[index];
+				StoredChunkInfo chunk;
+				chunk.Hash = row.Hash.GetOr(ContentHash{});
+				chunk.StoredSize = row.StoredSize;
+				chunk.Location = EChunkLocation::Small;
+				check(chunk, results[index], row.Hash.HasValue());
 			}
 
-			CR_TRY(CheckStoredFields(row.Codec, row.Size));
+			return {};
+		}
 
-			return VerifyChunk(
-				static_cast<EChunkCodec>(row.Codec),
-				row.Bytes.ToByteView(),
-				static_cast<uint32>(row.Size),
-				*row.Hash);
-		};
-
-		check(chunk, decode());
+		for (const SmallChunkRow& row : page)
+		{
+			StoredChunkInfo chunk;
+			chunk.Hash = row.Hash.GetOr(ContentHash{});
+			chunk.StoredSize = row.StoredSize;
+			chunk.Location = EChunkLocation::Small;
+			check(chunk, verify_small_row(row), row.Hash.HasValue());
+		}
 
 		return {};
 	}));
+
+	struct PendingLooseVerify
+	{
+		StoredChunkInfo Info;
+		String Path;
+	};
+
+	constexpr size_t kLooseVerifyBatch = 64;
+	Array<PendingLooseVerify> loose_batch;
+	loose_batch.Reserve(kLooseVerifyBatch);
+
+	const auto verify_loose_one = [](const PendingLooseVerify& entry) -> Result<> {
+		CR_TRY_ASSIGN(const LooseChunkContents contents, ReadLooseChunkFile(entry.Path.View(), kMaxChunkSize));
+		CR_TRY(CheckStoredFields(static_cast<int64>(contents.Header.Codec), contents.Header.Size));
+
+		return VerifyChunk(contents.Header.Codec, contents.Payload.ToByteView(), contents.Header.Size, entry.Info.Hash);
+	};
+
+	const auto flush_loose_batch = [&]() {
+		if (loose_batch.IsEmpty())
+		{
+			return;
+		}
+
+		if (use_tasks && loose_batch.Size() >= 2)
+		{
+			Array<Result<>> results;
+			results.Resize(loose_batch.Size());
+			tasks->ParallelForEach(static_cast<uint32>(loose_batch.Size()), [&](uint32 index) {
+				results[index] = verify_loose_one(loose_batch[index]);
+			});
+
+			for (size_t index = 0; index < loose_batch.Size(); ++index)
+			{
+				check(loose_batch[index].Info, results[index], true);
+			}
+		}
+		else
+		{
+			for (const PendingLooseVerify& entry : loose_batch)
+			{
+				check(entry.Info, verify_loose_one(entry), true);
+			}
+		}
+
+		loose_batch.Clear();
+	};
 
 	CR_TRY(ForEachLooseFile([&](const ContentHash& hash, StringView path, uint64 file_size) -> Result<> {
-		StoredChunkInfo chunk;
-		chunk.Hash = hash;
-		chunk.StoredSize = file_size > LooseChunkHeader::kSize ? file_size - LooseChunkHeader::kSize : 0;
-		chunk.Location = EChunkLocation::Loose;
+		PendingLooseVerify& entry = loose_batch.EmplaceBack();
+		entry.Info.Hash = hash;
+		entry.Info.StoredSize = file_size > LooseChunkHeader::kSize ? file_size - LooseChunkHeader::kSize : 0;
+		entry.Info.Location = EChunkLocation::Loose;
+		entry.Path = path;
 
-		const auto decode = [&]() -> Result<> {
-			CR_TRY_ASSIGN(const LooseChunkContents contents, ReadLooseChunkFile(path, kMaxChunkSize));
-			CR_TRY(CheckStoredFields(static_cast<int64>(contents.Header.Codec), contents.Header.Size));
-
-			return VerifyChunk(contents.Header.Codec, contents.Payload.ToByteView(), contents.Header.Size, hash);
-		};
-
-		check(chunk, decode());
+		if (loose_batch.Size() >= kLooseVerifyBatch)
+		{
+			flush_loose_batch();
+		}
 
 		return {};
 	}));
+
+	flush_loose_batch();
 
 	return stats;
 }

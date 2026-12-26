@@ -11,6 +11,7 @@
 #include <Core/IO/Path.hpp>
 #include <Core/Memory/ByteBuffer.hpp>
 #include <Core/Memory/Memory.hpp>
+#include <Core/Threads/LockGuard.hpp>
 #include <Crumb/Client/Workspace/Workspace.hpp>
 #include <Crumb/Common/Depot/DepotPath.hpp>
 #include <Crumb/Common/Text/LineEndings.hpp>
@@ -31,8 +32,47 @@ std::filesystem::path ToFileSystemPath(StringView text)
 	return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(text.Data()), text.Size()));
 }
 
-Result<> CheckNoSymlinkEscape(const Workspace& workspace, StringView stream_path)
+Result<> CheckNoSymlinkEscape(
+	const Workspace& workspace,
+	StringView stream_path,
+	StringView local_path,
+	VerifiedFolderCache* folder_cache,
+	bool& out_folder_verified,
+	bool& out_is_folder)
 {
+	out_folder_verified = false;
+	out_is_folder = false;
+
+	const size_t last_slash = stream_path.FindLast('/');
+
+	if (last_slash != kInvalidIndex && folder_cache != nullptr)
+	{
+		const String folded_folder = FoldPathCase(stream_path.Substring(0, last_slash));
+
+		if (folder_cache->Contains(folded_folder.View()))
+		{
+			out_folder_verified = true;
+			std::error_code error;
+			const std::filesystem::file_status status =
+				std::filesystem::symlink_status(ToFileSystemPath(local_path), error);
+
+			if (!error)
+			{
+				if (status.type() == std::filesystem::file_type::symlink)
+				{
+					return CR_MAKE_ERROR("Refusing to traverse symbolic link at {}", local_path);
+				}
+
+				if (status.type() == std::filesystem::file_type::directory)
+				{
+					out_is_folder = true;
+				}
+			}
+
+			return {};
+		}
+	}
+
 	String current(workspace.GetRoot());
 	size_t start = 0;
 
@@ -49,9 +89,17 @@ Result<> CheckNoSymlinkEscape(const Workspace& workspace, StringView stream_path
 			const std::filesystem::file_status status =
 				std::filesystem::symlink_status(ToFileSystemPath(current.View()), error);
 
-			if (!error && status.type() == std::filesystem::file_type::symlink)
+			if (!error)
 			{
-				return CR_MAKE_ERROR("Refusing to traverse symbolic link at {}", current);
+				if (status.type() == std::filesystem::file_type::symlink)
+				{
+					return CR_MAKE_ERROR("Refusing to traverse symbolic link at {}", current);
+				}
+
+				if (slash == kInvalidIndex && status.type() == std::filesystem::file_type::directory)
+				{
+					out_is_folder = true;
+				}
 			}
 		}
 
@@ -64,6 +112,14 @@ Result<> CheckNoSymlinkEscape(const Workspace& workspace, StringView stream_path
 	}
 
 	return {};
+}
+
+Result<> CheckNoSymlinkEscape(const Workspace& workspace, StringView stream_path)
+{
+	bool folder_verified = false;
+	bool is_folder = false;
+
+	return CheckNoSymlinkEscape(workspace, stream_path, StringView(), nullptr, folder_verified, is_folder);
 }
 
 Result<> WriteWithCrLf(StringView from, StringView to)
@@ -111,16 +167,81 @@ Result<> WriteWithCrLf(StringView from, StringView to)
 		CR_TRY(output.WriteRaw(out, written));
 	}
 
-	CR_TRY(output.Flush());
-
 	return output.Close();
+}
+
+Result<> WriteBytesWithCrLf(ConstByteView bytes, StringView to, uint64& out_size)
+{
+	if (bytes.IsEmpty())
+	{
+		out_size = 0;
+
+		return WriteFileBytes(to, ConstByteView());
+	}
+
+	const char* text = reinterpret_cast<const char*>(bytes.Data());
+	size_t line_feeds = 0;
+	size_t scan = 0;
+
+	while (scan < bytes.Size())
+	{
+		const void* found = std::memchr(text + scan, '\n', bytes.Size() - scan);
+
+		if (found == nullptr)
+		{
+			break;
+		}
+
+		++line_feeds;
+		scan = static_cast<size_t>(static_cast<const char*>(found) - text) + 1;
+	}
+
+	if (line_feeds == 0)
+	{
+		out_size = bytes.Size();
+
+		return WriteFileBytes(to, bytes);
+	}
+
+	ByteBuffer converted(bytes.Size() + line_feeds, false);
+	char* out = reinterpret_cast<char*>(converted.Data());
+	size_t written = 0;
+	size_t start = 0;
+
+	for (;;)
+	{
+		const void* found = std::memchr(text + start, '\n', bytes.Size() - start);
+
+		if (found == nullptr)
+		{
+			break;
+		}
+
+		const size_t line_feed = static_cast<size_t>(static_cast<const char*>(found) - text);
+		Memory::Copy(out + written, text + start, line_feed - start);
+		written += line_feed - start;
+		out[written++] = '\r';
+		out[written++] = '\n';
+		start = line_feed + 1;
+	}
+
+	Memory::Copy(out + written, text + start, bytes.Size() - start);
+	written += bytes.Size() - start;
+	out_size = written;
+
+	return WriteFileBytes(to, converted.ToByteView());
 }
 
 Result<PlacedFile> FinishAndRename(
 	StringView path,
 	StringView local_path,
+	StringView stream_path,
 	const FileType& type,
-	Optional<int64> write_time)
+	Optional<int64> write_time,
+	bool folder_verified,
+	bool is_folder,
+	VerifiedFolderCache* folder_cache,
+	Optional<uint64> known_size)
 {
 	CR_TRY(SetFileExecutable(path, type.HasFlag(EFileTypeFlags::Executable)));
 
@@ -131,30 +252,52 @@ Result<PlacedFile> FinishAndRename(
 
 	CR_TRY(SetFileReadOnly(path, !type.HasFlag(EFileTypeFlags::Writable)));
 
-	const StringView folder = FolderOf(local_path);
-
-	if (!folder.IsEmpty())
+	if (!folder_verified)
 	{
-		Result<> created = CreateFolders(folder);
+		const StringView folder = FolderOf(local_path);
 
-		if (!created)
+		if (!folder.IsEmpty())
 		{
-			return CR_MAKE_ERROR(
-				"Can't make the folder for {}, which a file in the workspace may be in the way of: {}",
-				local_path,
-				created.error().Message());
+			Result<> created = CreateFolders(folder);
+
+			if (!created)
+			{
+				return CR_MAKE_ERROR(
+					"Can't make the folder for {}, which a file in the workspace may be in the way of: {}",
+					local_path,
+					created.error().Message());
+			}
+
+			if (folder_cache != nullptr)
+			{
+				const size_t last_slash = stream_path.FindLast('/');
+
+				if (last_slash != kInvalidIndex)
+				{
+					folder_cache->Insert(FoldPathCase(stream_path.Substring(0, last_slash)));
+				}
+			}
 		}
 	}
 
-	if (FolderExists(local_path))
+	if (is_folder)
 	{
 		return CR_MAKE_ERROR("Can't put a file at {}, where there is a folder", local_path);
 	}
 
-	CR_TRY(RenameFile(path, local_path));
+	CR_TRY(RenameFile(path, local_path, false));
 
 	PlacedFile placed;
-	CR_TRY_ASSIGN(placed.Size, GetFileSize(local_path));
+
+	if (known_size.HasValue())
+	{
+		placed.Size = *known_size;
+	}
+	else
+	{
+		CR_TRY_ASSIGN(placed.Size, GetFileSize(local_path));
+	}
+
 	CR_TRY_ASSIGN(placed.WriteTime, GetWriteTime(local_path));
 
 	return placed;
@@ -196,12 +339,26 @@ void RemoveEmptyFoldersAbove(const Workspace& workspace, StringView local_path)
 
 } // namespace
 
+bool VerifiedFolderCache::Contains(StringView folded_folder) const
+{
+	UniqueLock lock(mLock);
+
+	return mFolders.Contains(folded_folder);
+}
+
+void VerifiedFolderCache::Insert(String folded_folder)
+{
+	UniqueLock lock(mLock);
+	mFolders.Insert(std::move(folded_folder));
+}
+
 Result<PlacedFile> PlaceFile(
 	const Workspace& workspace,
 	StringView temp_path,
 	StringView stream_path,
 	const FileType& type,
-	Optional<int64> write_time)
+	Optional<int64> write_time,
+	VerifiedFolderCache* folder_cache)
 {
 	Result<String> local_path = workspace.ToLocalPath(stream_path);
 
@@ -212,7 +369,12 @@ Result<PlacedFile> PlaceFile(
 		return std::unexpected(local_path.error());
 	}
 
-	if (Result<> safe = CheckNoSymlinkEscape(workspace, stream_path); !safe)
+	bool folder_verified = false;
+	bool is_folder = false;
+
+	if (Result<> safe =
+	        CheckNoSymlinkEscape(workspace, stream_path, local_path->View(), folder_cache, folder_verified, is_folder);
+	    !safe)
 	{
 		DiscardTemp(temp_path);
 
@@ -224,8 +386,21 @@ Result<PlacedFile> PlaceFile(
 
 	if (!convert)
 	{
-		Result<PlacedFile> placed = FinishAndRename(temp_path, local_path->View(), type, write_time);
-		DiscardTemp(temp_path);
+		Result<PlacedFile> placed = FinishAndRename(
+			temp_path,
+			local_path->View(),
+			stream_path,
+			type,
+			write_time,
+			folder_verified,
+			is_folder,
+			folder_cache,
+			{});
+
+		if (!placed)
+		{
+			DiscardTemp(temp_path);
+		}
 
 		return placed;
 	}
@@ -241,8 +416,67 @@ Result<PlacedFile> PlaceFile(
 		return std::unexpected(converted.error());
 	}
 
-	Result<PlacedFile> placed = FinishAndRename(converted_path.View(), local_path->View(), type, write_time);
-	DiscardTemp(converted_path.View());
+	Result<PlacedFile> placed = FinishAndRename(
+		converted_path.View(),
+		local_path->View(),
+		stream_path,
+		type,
+		write_time,
+		folder_verified,
+		is_folder,
+		folder_cache,
+		{});
+
+	if (!placed)
+	{
+		DiscardTemp(converted_path.View());
+	}
+
+	return placed;
+}
+
+Result<PlacedFile> PlaceFileBytes(
+	const Workspace& workspace,
+	ConstByteView bytes,
+	StringView stream_path,
+	const FileType& type,
+	Optional<int64> write_time,
+	VerifiedFolderCache* folder_cache)
+{
+	CR_TRY_ASSIGN(const String local_path, workspace.ToLocalPath(stream_path));
+	bool folder_verified = false;
+	bool is_folder = false;
+	CR_TRY(CheckNoSymlinkEscape(workspace, stream_path, local_path.View(), folder_cache, folder_verified, is_folder));
+
+	const String temp_path = workspace.MakeTempPath();
+	const bool convert = type.Base == EFileTypeBase::Text &&
+	                     ResolveLineEndings(workspace.GetConfig().LineEndings) == ELineEndings::CRLF;
+	uint64 written_size = bytes.Size();
+	Result<> written =
+		convert ? WriteBytesWithCrLf(bytes, temp_path.View(), written_size) : WriteFileBytes(temp_path.View(), bytes);
+
+	if (!written)
+	{
+		DiscardTemp(temp_path.View());
+
+		return std::unexpected(written.error());
+	}
+
+	Result<PlacedFile> placed = FinishAndRename(
+		temp_path.View(),
+		local_path.View(),
+		stream_path,
+		type,
+		write_time,
+		folder_verified,
+		is_folder,
+		folder_cache,
+		written_size);
+
+	if (!placed)
+	{
+		DiscardTemp(temp_path.View());
+	}
 
 	return placed;
 }
@@ -299,19 +533,19 @@ Result<bool> MoveWorkspaceFile(const Workspace& workspace, StringView from_strea
 	if (case_only && from != to)
 	{
 		const String temp = workspace.MakeTempPath();
-		CR_TRY(RenameFile(from.View(), temp.View()));
-		Result<> moved = RenameFile(temp.View(), to.View());
+		CR_TRY(RenameFile(from.View(), temp.View(), false));
+		Result<> moved = RenameFile(temp.View(), to.View(), false);
 
 		if (!moved)
 		{
-			(void)RenameFile(temp.View(), from.View());
+			(void)RenameFile(temp.View(), from.View(), false);
 
 			return std::unexpected(std::move(moved.error()));
 		}
 	}
 	else if (from != to)
 	{
-		CR_TRY(RenameFile(from.View(), to.View()));
+		CR_TRY(RenameFile(from.View(), to.View(), false));
 	}
 
 	CR_TRY(SetFileReadOnly(to.View(), false));

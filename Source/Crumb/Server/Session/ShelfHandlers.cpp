@@ -15,6 +15,7 @@
 #include <Crumb/Server/Depot/Depot.hpp>
 #include <Crumb/Server/Session/ServerPermissions.hpp>
 #include <Crumb/Server/Session/StoredContentCheck.hpp>
+#include <Crumb/Server/Store/ChunkStore.hpp>
 
 #include <utility>
 
@@ -54,17 +55,19 @@ DepotResult<> HandleShelveFiles(ServerSession& session, const Frame& request)
 		return DepotError(EErrorCode::InvalidArgument, String(received.error().Message()));
 	}
 
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+
 	ShelvePlan& plan = *received;
 	Array<DepotSubmitFile> files;
 	files.Reserve(plan.Files.Size());
 
 	for (SubmitFile& shelved : plan.Files)
 	{
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), shelved.Record.StreamPath.View(), EPathAccess::Write));
+		CR_TRY(permissions.Check(workspace->StreamRoot.View(), shelved.Record.StreamPath.View(), EPathAccess::Write));
 
 		if (!shelved.Record.MoveSource.IsEmpty())
 		{
-			CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), shelved.Record.MoveSource.View(), EPathAccess::Write));
+			CR_TRY(permissions.Check(workspace->StreamRoot.View(), shelved.Record.MoveSource.View(), EPathAccess::Write));
 		}
 
 		DepotSubmitFile& file = files.EmplaceBack();
@@ -101,6 +104,9 @@ DepotResult<> HandleShelveFiles(ServerSession& session, const Frame& request)
 
 		return {};
 	}
+
+	Array<DepotVerifiedContent> verified_updates;
+	verified_updates.Reserve(prepared.UnverifiedContents.Size());
 
 	for (const ChunkedContent& content : prepared.UnverifiedContents)
 	{
@@ -154,9 +160,15 @@ DepotResult<> HandleShelveFiles(ServerSession& session, const Frame& request)
 				content.Id);
 		}
 
-		CR_TRY(depot.SetVerifiedContent(content, check == EStoredContentCheck::Matches));
+		verified_updates.PushBack(DepotVerifiedContent{&content, check == EStoredContentCheck::Matches});
 	}
 
+	if (!verified_updates.IsEmpty())
+	{
+		CR_TRY(depot.SetVerifiedContents(Span<const DepotVerifiedContent>(verified_updates.Data(), verified_updates.Size())));
+	}
+
+	CR_TRY(session.GetStore().Sync());
 	CR_TRY_ASSIGN(const DepotShelveResult committed, depot.CommitShelve(depot_plan));
 	CR_TRY(SendShelveFilesResponse(
 		session.GetStream(),

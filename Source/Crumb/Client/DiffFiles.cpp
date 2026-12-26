@@ -6,6 +6,7 @@
 #include <Crumb/Client/DiffFiles.hpp>
 
 #include <Core/Containers/HashMap.hpp>
+#include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/IO/Path.hpp>
@@ -18,6 +19,7 @@
 #include <Crumb/Client/Workspace/HaveList.hpp>
 #include <Crumb/Client/Workspace/StoredFormReader.hpp>
 #include <Crumb/Client/Workspace/Workspace.hpp>
+#include <Crumb/Common/Content/ContentHasher.hpp>
 #include <Crumb/Common/Depot/DepotPath.hpp>
 #include <Crumb/Common/Depot/RevisionSpec.hpp>
 #include <Crumb/Common/Protocol/HistoryMessages.hpp>
@@ -256,29 +258,19 @@ public:
 		if (!mShelfQueries.IsEmpty())
 		{
 			HashMap<PendingChangeId, Array<String>> patterns_by_shelf;
+			HashMap<PendingChangeId, HashSet<String>> seen_by_shelf;
 
 			for (const ShelfQuery& query : mShelfQueries)
 			{
-				Array<String>& shelf_patterns = patterns_by_shelf[query.Change];
 				const String folded = FoldPathCase(query.StreamPath.View());
-				bool seen = false;
 
-				for (const String& existing : shelf_patterns)
+				if (seen_by_shelf[query.Change].Insert(folded))
 				{
-					if (FoldPathCase(existing.View()) == folded)
-					{
-						seen = true;
-						break;
-					}
-				}
-
-				if (!seen)
-				{
-					shelf_patterns.PushBack(query.StreamPath);
+					patterns_by_shelf[query.Change].PushBack(query.StreamPath);
 				}
 			}
 
-			HashMap<PendingChangeId, ShelfDescription> loaded_shelves;
+			HashMap<PendingChangeId, HashMap<String, FileRecord>> shelf_files;
 
 			for (const auto& entry : patterns_by_shelf)
 			{
@@ -295,37 +287,41 @@ public:
 						Format("Shelf {} is in stream {}, not {}", entry.Key, described.Shelf.Stream, stream));
 				}
 
-				loaded_shelves.Insert(entry.Key, std::move(described));
+				HashMap<String, FileRecord> indexed;
+				indexed.Reserve(described.Files.Size());
+
+				for (const ShelvedFileRecord& sf : described.Files)
+				{
+					if (!IsRemovingAction(sf.Action))
+					{
+						FileRecord rec;
+						rec.StreamPath = sf.StreamPath;
+						rec.Action = sf.Action;
+						rec.Type = sf.Type;
+						rec.ContentId = sf.ContentId;
+						rec.Size = sf.Size;
+						indexed.Insert(FoldPathCase(sf.StreamPath.View()), std::move(rec));
+					}
+				}
+
+				shelf_files.Insert(entry.Key, std::move(indexed));
 			}
 
 			mShelfFound.Reserve(mShelfQueries.Size());
 
 			for (const ShelfQuery& query : mShelfQueries)
 			{
-				const ShelfDescription& described = loaded_shelves.Find(query.Change)->Value;
-				const String folded = FoldPathCase(query.StreamPath.View());
-				Optional<FileRecord> matched;
+				const HashMap<String, FileRecord>& indexed = shelf_files.Find(query.Change)->Value;
+				const auto found = indexed.Find(FoldPathCase(query.StreamPath.View()));
 
-				for (const ShelvedFileRecord& sf : described.Files)
+				if (found != indexed.end())
 				{
-					if (FoldPathCase(sf.StreamPath.View()) == folded)
-					{
-						if (!IsRemovingAction(sf.Action))
-						{
-							FileRecord rec;
-							rec.StreamPath = sf.StreamPath;
-							rec.Action = sf.Action;
-							rec.Type = sf.Type;
-							rec.ContentId = sf.ContentId;
-							rec.Size = sf.Size;
-							matched = std::move(rec);
-						}
-
-						break;
-					}
+					mShelfFound.PushBack(Optional<FileRecord>(found->Value));
 				}
-
-				mShelfFound.PushBack(std::move(matched));
+				else
+				{
+					mShelfFound.PushBack(Optional<FileRecord>());
+				}
 			}
 		}
 
@@ -466,7 +462,31 @@ ClientResult<> MeasureSide(const DiffItem& item, const DiffSide& side, uint64& o
 	return {};
 }
 
-ClientResult<DiffedFile> DiffOne(Connection& connection, ChunkCache* cache, const DiffItem& item, size_t context_lines, DiffSink sink)
+ClientResult<String> LoadLocalTextSide(const DiffSide& side, uint64& out_size, ContentHash& out_id)
+{
+	Result<ByteBuffer> bytes = ReadFileBytes(side.LocalPath.View());
+
+	if (!bytes)
+	{
+		return RemoteError(std::move(bytes.error()));
+	}
+
+	String text(StringView(reinterpret_cast<const char*>(bytes->Data()), bytes->Size()));
+	NormalizeLineEndingsInPlace(text);
+	out_size = text.Size();
+	out_id = HashContent(ConstByteView(reinterpret_cast<const std::byte*>(text.Data()), text.Size()));
+
+	return text;
+}
+
+ClientResult<DiffedFile> DiffOne(
+	const Workspace& workspace,
+	Connection& connection,
+	ChunkCache*& cache,
+	ChunkCache& own_cache,
+	const DiffItem& item,
+	size_t context_lines,
+	DiffSink sink)
 {
 	DiffedFile file;
 	file.StreamPath = item.StreamPath;
@@ -474,12 +494,12 @@ ClientResult<DiffedFile> DiffOne(Connection& connection, ChunkCache* cache, cons
 	file.OtherLabel = LabelSide(item, item.Other);
 	file.bBinary = (!item.Base.bAbsent && SideType(item, item.Base).Base == EFileTypeBase::Binary) ||
 	               (!item.Other.bAbsent && SideType(item, item.Other).Base == EFileTypeBase::Binary);
-	CR_TRY(MeasureSide(item, item.Base, file.BaseSize, file.BaseId));
-	CR_TRY(MeasureSide(item, item.Other, file.OtherSize, file.OtherId));
-	file.bDiffers = item.Base.bAbsent != item.Other.bAbsent || file.BaseId != file.OtherId;
 
 	if (file.bBinary)
 	{
+		CR_TRY(MeasureSide(item, item.Base, file.BaseSize, file.BaseId));
+		CR_TRY(MeasureSide(item, item.Other, file.OtherSize, file.OtherId));
+		file.bDiffers = item.Base.bAbsent != item.Other.bAbsent || file.BaseId != file.OtherId;
 		CR_TRY(sink(Format(
 						"Binary files {} ({} bytes, {}) and {} ({} bytes, {}) {}\n",
 						file.BaseLabel,
@@ -494,13 +514,51 @@ ClientResult<DiffedFile> DiffOne(Connection& connection, ChunkCache* cache, cons
 		return file;
 	}
 
+	Optional<String> loaded_base;
+	Optional<String> loaded_other;
+
+	if (!item.Base.bAbsent && !item.Base.LocalPath.IsEmpty())
+	{
+		CR_TRY_ASSIGN(loaded_base, LoadLocalTextSide(item.Base, file.BaseSize, file.BaseId));
+	}
+	else
+	{
+		CR_TRY(MeasureSide(item, item.Base, file.BaseSize, file.BaseId));
+	}
+
+	if (!item.Other.bAbsent && !item.Other.LocalPath.IsEmpty())
+	{
+		CR_TRY_ASSIGN(loaded_other, LoadLocalTextSide(item.Other, file.OtherSize, file.OtherId));
+	}
+	else
+	{
+		CR_TRY(MeasureSide(item, item.Other, file.OtherSize, file.OtherId));
+	}
+
+	file.bDiffers = item.Base.bAbsent != item.Other.bAbsent || file.BaseId != file.OtherId;
+
 	if (!file.bDiffers)
 	{
 		return file;
 	}
 
-	CR_TRY_ASSIGN(const String base_text, ReadSideText(connection, cache, item, item.Base));
-	CR_TRY_ASSIGN(const String other_text, ReadSideText(connection, cache, item, item.Other));
+	auto read_side = [&](const DiffSide& side, Optional<String>& preloaded) -> ClientResult<String> {
+		if (preloaded.HasValue())
+		{
+			return std::move(*preloaded);
+		}
+
+		if (!side.bAbsent && side.LocalPath.IsEmpty() && cache == nullptr)
+		{
+			CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
+			cache = &own_cache;
+		}
+
+		return ReadSideText(connection, cache, item, side);
+	};
+
+	CR_TRY_ASSIGN(const String base_text, read_side(item.Base, loaded_base));
+	CR_TRY_ASSIGN(const String other_text, read_side(item.Other, loaded_other));
 	const Array<DiffEdit> edits = DiffText(base_text.View(), other_text.View());
 	UnifiedDiffSettings settings;
 	settings.BaseLabel = file.BaseLabel.View();
@@ -658,17 +716,11 @@ ClientResult<DiffFilesResult> DiffFiles(Workspace& workspace, Connection& connec
 	ChunkCache own_cache;
 	ChunkCache* cache = options.pCache;
 
-	if (cache == nullptr)
-	{
-		CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
-		cache = &own_cache;
-	}
-
 	DiffFilesResult result;
 
 	for (const DiffItem& item : items)
 	{
-		CR_TRY_ASSIGN(DiffedFile file, DiffOne(connection, cache, item, options.ContextLines, sink));
+		CR_TRY_ASSIGN(DiffedFile file, DiffOne(workspace, connection, cache, own_cache, item, options.ContextLines, sink));
 		result.Files.PushBack(std::move(file));
 	}
 

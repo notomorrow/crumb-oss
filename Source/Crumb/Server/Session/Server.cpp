@@ -19,6 +19,7 @@
 #include <Crumb/Server/Web/HttpServer.hpp>
 #include <Crumb/Server/Web/WebApi.hpp>
 
+#include <algorithm>
 #include <atomic>
 
 namespace CR {
@@ -32,7 +33,7 @@ constexpr int32 kListenBacklog = 64;
 TaskSystemDesc MakeServerTaskSystemDesc()
 {
 	TaskSystemDesc desc;
-	desc.NumForegroundWorkers = 4;
+	desc.NumForegroundWorkers = std::clamp(GetHardwareThreadCount(), 4u, 32u);
 	desc.NumBackgroundWorkers = 1;
 	desc.NumPriorityWorkers = 1;
 
@@ -90,8 +91,9 @@ public:
 	{
 		mIdleMilliseconds = idle_milliseconds;
 		mMaxConnections = settings.MaxConnections;
-		CR_TRY(mDepot.Open(settings.Root.View()));
-		CR_TRY(mStore.Open(GetServerChunksFolder(settings.Root.View()).View()));
+		const uint32 reader_count = std::clamp(GetHardwareThreadCount() * 2, 16u, 64u);
+		CR_TRY(mDepot.Open(settings.Root.View(), reader_count));
+		CR_TRY(mStore.Open(GetServerChunksFolder(settings.Root.View()).View(), reader_count));
 		CR_TRY(Listen(settings));
 
 		mTasks = MakeUnique<TaskSystem>(MakeServerTaskSystemDesc());

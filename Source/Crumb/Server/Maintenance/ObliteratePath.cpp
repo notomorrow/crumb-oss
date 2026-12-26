@@ -150,8 +150,7 @@ Result<ObliteratePlan> ComputePlan(Database& db, const PathPattern& pattern, boo
 	{
 		CR_TRY_ASSIGN(
 			Statement files,
-			db.Prepare("SELECT f.Id, f.Stream, f.Path, f.FoldedPath, "
-			           "(SELECT COUNT(*) FROM Revisions r WHERE r.File = f.Id) "
+			db.Prepare("SELECT f.Id, f.Stream, f.Path, f.FoldedPath "
 			           "FROM Files f ORDER BY f.Stream, f.FoldedPath"));
 
 		while (true)
@@ -167,7 +166,6 @@ Result<ObliteratePlan> ComputePlan(Database& db, const PathPattern& pattern, boo
 			const StreamId stream_id = files.GetId<StreamId>(1);
 			const StringView path = files.GetText(2);
 			const StringView folded_path = files.GetText(3);
-			const uint64 num_revs = files.GetUInt64(4);
 
 			if (!MatchesStreamPath(pattern, stream_roots, stream_id, folded_path))
 			{
@@ -178,9 +176,7 @@ Result<ObliteratePlan> ComputePlan(Database& db, const PathPattern& pattern, boo
 			ObliteratedFile entry;
 			entry.File = file_id;
 			entry.DepotPath = Format("{}/{}", root->Value.Root, path);
-			entry.NumRevisions = num_revs;
 			plan.Result.Files.PushBack(std::move(entry));
-			plan.Result.NumRevisions += num_revs;
 			plan.MatchedFiles.Insert(file_id);
 		}
 	}
@@ -190,10 +186,11 @@ Result<ObliteratePlan> ComputePlan(Database& db, const PathPattern& pattern, boo
 		HashSet<ChangeId> affected_changes;
 		CR_TRY_ASSIGN(Statement file_changes, db.Prepare("SELECT Change FROM Revisions WHERE File = ?1"));
 
-		for (const ObliteratedFile& file : plan.Result.Files)
+		for (ObliteratedFile& file : plan.Result.Files)
 		{
 			file_changes.Reset();
 			CR_TRY(file_changes.BindId(1, file.File));
+			uint64 num_revs = 0;
 
 			while (true)
 			{
@@ -204,8 +201,12 @@ Result<ObliteratePlan> ComputePlan(Database& db, const PathPattern& pattern, boo
 					break;
 				}
 
+				++num_revs;
 				affected_changes.Insert(file_changes.GetId<ChangeId>(0));
 			}
+
+			file.NumRevisions = num_revs;
+			plan.Result.NumRevisions += num_revs;
 		}
 
 		CR_TRY_ASSIGN(Statement change_files, db.Prepare("SELECT File FROM Revisions WHERE Change = ?1"));
@@ -254,23 +255,51 @@ Result<ObliteratePlan> ComputePlan(Database& db, const PathPattern& pattern, boo
 			}
 		}
 
-		CR_TRY_ASSIGN(Statement list_integrations, db.Prepare("SELECT TargetFile, SourceFile FROM Integrations"));
+		CR_TRY_ASSIGN(
+			Statement by_target,
+			db.Prepare("SELECT TargetFile, TargetChange FROM Integrations WHERE TargetFile = ?1"));
+		CR_TRY_ASSIGN(
+			Statement by_source,
+			db.Prepare("SELECT TargetFile, TargetChange FROM Integrations WHERE SourceFile = ?1"));
+		HashMap<FileId, HashSet<ChangeId>> counted_integrations;
 
-		while (true)
-		{
-			CR_TRY_ASSIGN(const bool has_row, list_integrations.Step());
-
-			if (!has_row)
-			{
-				break;
-			}
-
-			const FileId target = list_integrations.GetId<FileId>(0);
-			const FileId source = list_integrations.GetId<FileId>(1);
-
-			if (plan.MatchedFiles.Contains(target) || plan.MatchedFiles.Contains(source))
+		auto count_integration = [&](FileId target, ChangeId target_change) {
+			if (counted_integrations[target].Insert(target_change))
 			{
 				++plan.Result.NumIntegrationsRemoved;
+			}
+		};
+
+		for (const ObliteratedFile& file : plan.Result.Files)
+		{
+			by_target.Reset();
+			CR_TRY(by_target.BindId(1, file.File));
+
+			while (true)
+			{
+				CR_TRY_ASSIGN(const bool has_row, by_target.Step());
+
+				if (!has_row)
+				{
+					break;
+				}
+
+				count_integration(by_target.GetId<FileId>(0), by_target.GetId<ChangeId>(1));
+			}
+
+			by_source.Reset();
+			CR_TRY(by_source.BindId(1, file.File));
+
+			while (true)
+			{
+				CR_TRY_ASSIGN(const bool has_row, by_source.Step());
+
+				if (!has_row)
+				{
+					break;
+				}
+
+				count_integration(by_source.GetId<FileId>(0), by_source.GetId<ChangeId>(1));
 			}
 		}
 	}
@@ -464,9 +493,8 @@ Result<ObliterateResult> ObliterateServerPath(Depot& depot, const ObliterateOpti
 	if (!plan.MatchedFiles.IsEmpty())
 	{
 		CR_TRY_ASSIGN(Statement del_lock, db.Prepare("DELETE FROM Locks WHERE File = ?1"));
-		CR_TRY_ASSIGN(
-			Statement del_integrations,
-			db.Prepare("DELETE FROM Integrations WHERE TargetFile = ?1 OR SourceFile = ?1"));
+		CR_TRY_ASSIGN(Statement del_target_integrations, db.Prepare("DELETE FROM Integrations WHERE TargetFile = ?1"));
+		CR_TRY_ASSIGN(Statement del_source_integrations, db.Prepare("DELETE FROM Integrations WHERE SourceFile = ?1"));
 		CR_TRY_ASSIGN(
 			Statement clear_source,
 			db.Prepare("UPDATE Revisions SET SourceFile = NULL WHERE SourceFile = ?1"));
@@ -479,9 +507,13 @@ Result<ObliterateResult> ObliterateServerPath(Depot& depot, const ObliterateOpti
 			CR_TRY(del_lock.BindId(1, file.File));
 			CR_TRY(del_lock.Run());
 
-			del_integrations.Reset();
-			CR_TRY(del_integrations.BindId(1, file.File));
-			CR_TRY(del_integrations.Run());
+			del_target_integrations.Reset();
+			CR_TRY(del_target_integrations.BindId(1, file.File));
+			CR_TRY(del_target_integrations.Run());
+
+			del_source_integrations.Reset();
+			CR_TRY(del_source_integrations.BindId(1, file.File));
+			CR_TRY(del_source_integrations.Run());
 
 			clear_source.Reset();
 			CR_TRY(clear_source.BindId(1, file.File));

@@ -333,8 +333,10 @@ HaveList& HaveList::operator=(HaveList&& other) noexcept
 	if (this != &other)
 	{
 		mFindStatement = Statement();
+		mFindOpenedStatement = Statement();
 		mDatabase = std::move(other.mDatabase);
 		mFindStatement = std::move(other.mFindStatement);
+		mFindOpenedStatement = std::move(other.mFindOpenedStatement);
 	}
 
 	return *this;
@@ -481,6 +483,37 @@ Result<> HaveList::ForEach(HaveVisitor visit, StringView folder)
 	return transaction.Commit();
 }
 
+Result<> HaveList::ForEachOffBaseOrAfter(ChangeId base, HaveVisitor visit)
+{
+	CR_TRY_ASSIGN(Transaction transaction, Transaction::BeginRead(mDatabase));
+	CR_TRY_ASSIGN(
+		Statement statement,
+		mDatabase.Prepare(Format(
+							  "SELECT {} FROM Have WHERE OffBase != 0 OR Change > ?1 ORDER BY FoldedPath",
+							  kHaveColumns)
+		                      .View()));
+	CR_TRY(statement.BindId(1, base));
+
+	HaveRow row;
+
+	for (;;)
+	{
+		CR_TRY_ASSIGN(const bool has_row, statement.Step());
+
+		if (!has_row)
+		{
+			break;
+		}
+
+		CR_TRY(ReadHaveRow(statement, row));
+		CR_TRY(visit(row));
+	}
+
+	statement = Statement();
+
+	return transaction.Commit();
+}
+
 Result<bool> HaveList::HasFiles(StringView path)
 {
 	const String folded = FoldPathCase(TrimSlashes(path));
@@ -526,19 +559,28 @@ Result<> HaveList::UpdateOpened(Span<const OpenedRow> upserts, Span<const String
 
 Result<Optional<OpenedRow>> HaveList::FindOpened(StringView path)
 {
-	CR_TRY_ASSIGN(
-		Statement statement,
-		mDatabase.Prepare(Format("SELECT {} FROM Opened WHERE FoldedPath = ?1", kOpenedColumns).View()));
-	CR_TRY(statement.BindText(1, FoldPathCase(path).View()));
-	CR_TRY_ASSIGN(const bool has_row, statement.Step());
+	if (!mFindOpenedStatement.IsValid())
+	{
+		CR_TRY_ASSIGN(
+			mFindOpenedStatement,
+			mDatabase.Prepare(Format("SELECT {} FROM Opened WHERE FoldedPath = ?1", kOpenedColumns).View()));
+	}
+
+	mFindOpenedStatement.Reset();
+	CR_TRY(mFindOpenedStatement.BindText(1, FoldPathCase(path).View()));
+	CR_TRY_ASSIGN(const bool has_row, mFindOpenedStatement.Step());
 
 	if (!has_row)
 	{
+		mFindOpenedStatement.Reset();
+
 		return Optional<OpenedRow>();
 	}
 
 	OpenedRow row;
-	CR_TRY(ReadOpenedRow(statement, row));
+	Result<> read = ReadOpenedRow(mFindOpenedStatement, row);
+	mFindOpenedStatement.Reset();
+	CR_TRY(read);
 
 	return Optional<OpenedRow>(std::move(row));
 }

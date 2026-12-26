@@ -17,6 +17,8 @@ namespace CR {
 
 void ThreadSleep(uint32 milliseconds);
 
+uint32 GetHardwareThreadCount();
+
 enum class ThreadPriorityValue : uint8
 {
 	Lowest,

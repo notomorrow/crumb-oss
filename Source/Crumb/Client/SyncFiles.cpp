@@ -289,7 +289,7 @@ Result<> RenameLocalCase(const Workspace& workspace, StringView from, StringView
 	}
 
 	const String temp = workspace.MakeTempPath();
-	CR_TRY(RenameFile(local_from.View(), temp.View()));
+	CR_TRY(RenameFile(local_from.View(), temp.View(), false));
 	const StringView folder = FolderOf(local_to.View());
 
 	if (!folder.IsEmpty())
@@ -298,17 +298,17 @@ Result<> RenameLocalCase(const Workspace& workspace, StringView from, StringView
 
 		if (!created)
 		{
-			(void)RenameFile(temp.View(), local_from.View());
+			(void)RenameFile(temp.View(), local_from.View(), false);
 
 			return created;
 		}
 	}
 
-	Result<> renamed = RenameFile(temp.View(), local_to.View());
+	Result<> renamed = RenameFile(temp.View(), local_to.View(), false);
 
 	if (!renamed)
 	{
-		(void)RenameFile(temp.View(), local_from.View());
+		(void)RenameFile(temp.View(), local_from.View(), false);
 
 		return renamed;
 	}
@@ -608,18 +608,32 @@ ClientResult<SyncFilesResult> SyncFiles(
 	CR_TRY_ASSIGN(const ChangeId base_change, have_list.GetBaseChange());
 	const ChangeId requested = options.Target.HasValue() ? *options.Target : kHeadChange;
 
+	const String view_hash = HashViewLines(view_lines);
+	CR_TRY_ASSIGN(const Optional<String> stored_view_hash, have_list.GetText("ViewHash"));
+	const bool view_changed = stored_view_hash.HasValue() && *stored_view_hash != view_hash;
+	const bool need_full_have =
+		options.bNone || (!options.TargetRevision.HasValue() && (base_change == ChangeId(0) || options.bForce || view_changed));
+
 	HashMap<String, HaveRow> have_rows;
 	uint64 have_count = 0;
-	CR_TRY(have_list.ForEach([&](const HaveRow& row) -> Result<> {
-		++have_count;
 
-		if (scope.Contains(row.Path.View()))
-		{
-			have_rows.Insert(row.FoldedPath, row);
-		}
+	if (need_full_have)
+	{
+		CR_TRY(have_list.ForEach([&](const HaveRow& row) -> Result<> {
+			++have_count;
 
-		return {};
-	}));
+			if (scope.Contains(row.Path.View()))
+			{
+				have_rows.Insert(row.FoldedPath, row);
+			}
+
+			return {};
+		}));
+	}
+	else
+	{
+		CR_TRY_ASSIGN(have_count, have_list.Count());
+	}
 
 	HashMap<String, OpenedRow> opened;
 	CR_TRY_ASSIGN(const Array<OpenedRow> opened_rows, have_list.GetOpened());
@@ -652,10 +666,6 @@ ClientResult<SyncFilesResult> SyncFiles(
 
 		return {};
 	};
-
-	const String view_hash = HashViewLines(view_lines);
-	CR_TRY_ASSIGN(const Optional<String> stored_view_hash, have_list.GetText("ViewHash"));
-	const bool view_changed = stored_view_hash.HasValue() && *stored_view_hash != view_hash;
 
 	if (options.bNone)
 	{
@@ -764,15 +774,20 @@ ClientResult<SyncFilesResult> SyncFiles(
 
 		Array<OffBasePath> off_base;
 
-		for (const auto& entry : have_rows)
-		{
-			if ((entry.Value.bOffBase || entry.Value.Change > base_change) && !candidates.Contains(entry.Key.View()))
+		CR_TRY(have_list.ForEachOffBaseOrAfter(base_change, [&](const HaveRow& row) -> Result<> {
+			if (scope.Contains(row.Path.View()))
 			{
-				off_base.PushBack(OffBasePath{entry.Key, entry.Value.Path});
-			}
-		}
+				have_rows.Insert(row.FoldedPath, row);
 
-		// Re-check opened files even when BaseChange matches head, in case a have row lagged behind BaseChange.
+				if (!candidates.Contains(row.FoldedPath.View()))
+				{
+					off_base.PushBack(OffBasePath{row.FoldedPath, row.Path});
+				}
+			}
+
+			return {};
+		}));
+
 		for (const OpenedRow& row : opened_rows)
 		{
 			if (scope.Contains(row.Path.View()))
@@ -862,6 +877,15 @@ ClientResult<SyncFilesResult> SyncFiles(
 		{
 			candidate.Have = found->Value;
 		}
+		else if (!need_full_have)
+		{
+			CR_TRY_ASSIGN(candidate.Have, have_list.Find(candidate.StreamPath.View()));
+
+			if (candidate.Have.HasValue())
+			{
+				have_rows.Insert(folded, *candidate.Have);
+			}
+		}
 
 		const auto opened_row = opened.Find(folded);
 		candidate.bOpened = opened_row != opened.end();
@@ -926,9 +950,33 @@ ClientResult<SyncFilesResult> SyncFiles(
 		}
 	}
 
-	std::sort(result.Files.begin(), result.Files.end(), [](const SyncFileAction& left, const SyncFileAction& right) {
-		return FoldPathCase(left.StreamPath.View()) < FoldPathCase(right.StreamPath.View());
-	});
+	if (result.Files.Size() > 1)
+	{
+		Array<String> folded_files;
+		folded_files.Reserve(result.Files.Size());
+		Array<size_t> order;
+		order.Resize(result.Files.Size());
+
+		for (size_t index = 0; index < result.Files.Size(); ++index)
+		{
+			folded_files.PushBack(FoldPathCase(result.Files[index].StreamPath.View()));
+			order[index] = index;
+		}
+
+		std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+			return folded_files[left].View() < folded_files[right].View();
+		});
+
+		Array<SyncFileAction> sorted;
+		sorted.Reserve(result.Files.Size());
+
+		for (const size_t index : order)
+		{
+			sorted.PushBack(std::move(result.Files[index]));
+		}
+
+		result.Files = std::move(sorted);
+	}
 
 	if (options.bPreview)
 	{

@@ -21,7 +21,11 @@
 #include <Crumb/Common/Content/ContentHash.hpp>
 #include <Crumb/Common/Database/DatabasePool.hpp>
 
+#include <atomic>
+
 namespace CR {
+
+class TaskSystem;
 
 enum class EChunkLocation : uint8
 {
@@ -101,7 +105,7 @@ public:
 
 	Result<bool> Put(const ContentHash& hash, EChunkCodec codec, ConstByteView encoded, uint32 size);
 
-	Result<> PutMany(Span<const ChunkToPut> chunks, Array<bool>& out_written);
+	Result<> PutMany(Span<const ChunkToPut> chunks, Array<bool>& out_written, TaskSystem* tasks = nullptr);
 
 	Result<> Sync();
 
@@ -109,11 +113,18 @@ public:
 
 	Result<Optional<ByteBuffer>> GetDecoded(const ContentHash& hash);
 
+	Result<Optional<ByteBuffer>> GetDecodedUnchecked(const ContentHash& hash);
+
 	Result<bool> Remove(const ContentHash& hash);
+
+	Result<uint64> RemoveMany(Span<const ContentHash> hashes);
 
 	Result<> ForEachChunk(StoredChunkCallback on_chunk);
 
-	Result<ChunkStoreVerifyStats> Verify(BadChunkCallback on_bad);
+	Result<ChunkStoreVerifyStats> Verify(
+		BadChunkCallback on_bad,
+		TaskSystem* tasks = nullptr,
+		FunctionRef<void(const ContentHash&)> on_valid = nullptr);
 
 	Result<uint64> RemoveStaleTemporaryFiles(uint32 min_age_seconds = kStaleTemporarySeconds);
 
@@ -129,12 +140,22 @@ public:
 private:
 	Result<bool> HasSmall(Database& reader, const ContentHash& hash);
 	Result<bool> PutSmall(const ContentHash& hash, EChunkCodec codec, ConstByteView encoded, uint32 size);
-	Result<bool> PutLoose(const ContentHash& hash, EChunkCodec codec, ConstByteView encoded, uint32 size);
+	Result<bool> PutLoose(
+		const ContentHash& hash,
+		EChunkCodec codec,
+		ConstByteView encoded,
+		uint32 size,
+		bool check_small = true);
+
+	bool IsLooseDirKnown(const ContentHash& hash) const;
+	void MarkLooseDirKnown(const ContentHash& hash);
+	void ClearLooseDirKnown(const ContentHash& hash);
 
 	Result<> ForEachLooseFile(FunctionRef<Result<>(const ContentHash& hash, StringView path, uint64 file_size)> on_file);
 
 	String mFolder;
 	DatabasePool mPool;
+	std::atomic<uint64> mCreatedLooseDirs[1024]{};
 };
 
 } // namespace CR

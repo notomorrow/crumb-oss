@@ -13,6 +13,7 @@
 #include <Core/Utilities/Optional.hpp>
 #include <Core/Utilities/UUID.hpp>
 #include <Crumb/Common/Content/ChunkerSettings.hpp>
+#include <Crumb/Common/Content/ContentHash.hpp>
 #include <Crumb/Common/Depot/DepotIds.hpp>
 #include <Crumb/Common/Protocol/Frame.hpp>
 #include <Crumb/Common/Protocol/Message.hpp>
@@ -154,6 +155,7 @@ private:
 	UserId mUser = {};
 	String mUserName;
 	String mLoginToken;
+	Optional<ContentHash> mLoginTokenHash;
 	bool mbAdmin = false;
 	Optional<SessionWorkspace> mWorkspace;
 	bool mbCloseAfterReply = false;

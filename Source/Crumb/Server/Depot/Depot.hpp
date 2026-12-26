@@ -47,6 +47,12 @@ struct DepotScheduleResolveEntry
 	ChangeId HaveChange = {};
 };
 
+struct DepotVerifiedContent
+{
+	const ChunkedContent* pContent = nullptr;
+	bool bMatches = false;
+};
+
 struct DepotInitInfo
 {
 	UUID ServerId = UUID::Invalid();
@@ -126,6 +132,8 @@ public:
 	DepotResult<IssuedToken> IssueToken(UserId user, uint64 expiry_time);
 
 	DepotResult<UserId> ValidateToken(StringView token);
+
+	DepotResult<UserId> ValidateTokenHash(const ContentHash& token_hash);
 
 	DepotResult<bool> RevokeToken(StringView token);
 	DepotResult<uint64> RevokeUserTokens(UserId user);
@@ -309,6 +317,7 @@ public:
 	DepotResult<> RecordContents(Span<const ChunkedContent> contents);
 	DepotResult<> SetContentVerified(const ContentHash& id, bool matches);
 	DepotResult<> SetVerifiedContent(const ChunkedContent& content, bool matches);
+	DepotResult<> SetVerifiedContents(Span<const DepotVerifiedContent> updates);
 	DepotResult<> RecordStagedChunks(Span<const DepotChunk> chunks, uint64 time);
 	DepotResult<> FindMissingChunks(Span<const ContentHash> hashes, Array<ContentHash>& out_missing);
 	DepotResult<> FindKnownContents(Span<const ContentHash> ids, Array<ContentHash>& out_known);
@@ -409,6 +418,10 @@ public:
 		StringView description);
 
 	DepotResult<DepotChange> DescribeChange(ChangeId change, DepotRevisionCallback on_file = nullptr);
+
+	DepotResult<bool> ChangeHasMatchingFile(
+		ChangeId change,
+		FunctionRef<bool(StringView path, StringView folded_path)> matches);
 
 	DepotResult<DepotChange> DescribeChangeHeader(ChangeId change, bool count_files = false);
 

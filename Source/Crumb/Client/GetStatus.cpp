@@ -5,6 +5,7 @@
 
 #include <Crumb/Client/GetStatus.hpp>
 
+#include <Core/Containers/HashMap.hpp>
 #include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
@@ -43,9 +44,15 @@ ClientResult<WorkspaceScan> GetStatus(Workspace& workspace, Connection* connecti
 		return scan;
 	}
 
-	WorkspaceScan merged;
-	HashSet<String> seen_paths;
-	HashSet<String> seen_folders;
+	struct FolderRequest
+	{
+		String ScanFolder;
+		bool bWholeFolder = false;
+		HashSet<String> WantedFiles;
+	};
+
+	Array<FolderRequest> groups;
+	HashMap<String, size_t> group_index;
 
 	for (const String& path : options.Paths)
 	{
@@ -53,26 +60,50 @@ ClientResult<WorkspaceScan> GetStatus(Workspace& workspace, Connection* connecti
 		const String local = stream_path.IsEmpty() ? String(workspace.GetRoot()) : JoinPath(workspace.GetRoot(), stream_path.View());
 		const bool folder = stream_path.IsEmpty() || FolderExists(local.View());
 		const String scan_folder = folder ? stream_path : String(FolderOf(stream_path.View()));
-		scan_options.Folder = scan_folder.View();
+		const String folded_folder = FoldPathCase(scan_folder.View());
+		size_t slot = groups.Size();
+
+		if (group_index.Insert(folded_folder, slot))
+		{
+			FolderRequest& added = groups.EmplaceBack();
+			added.ScanFolder = scan_folder;
+		}
+		else
+		{
+			slot = group_index.At(folded_folder);
+		}
+
+		if (folder)
+		{
+			groups[slot].bWholeFolder = true;
+		}
+		else
+		{
+			groups[slot].WantedFiles.Insert(FoldPathCase(stream_path.View()));
+		}
+	}
+
+	WorkspaceScan merged;
+	HashSet<String> seen_paths;
+
+	for (const FolderRequest& group : groups)
+	{
+		scan_options.Folder = group.ScanFolder.View();
 		CR_TRY_ASSIGN(WorkspaceScan scan, ScanWorkspace(workspace, rules, scan_options));
-		const String folded = FoldPathCase(stream_path.View());
 
 		for (WorkspaceFileStatus& file : scan.Files)
 		{
 			const String file_folded = FoldPathCase(file.StreamPath.View());
 
-			if ((folder || file_folded == folded) && seen_paths.Insert(file_folded))
+			if ((group.bWholeFolder || group.WantedFiles.Contains(file_folded.View())) && seen_paths.Insert(file_folded))
 			{
 				merged.Files.PushBack(std::move(file));
 			}
 		}
 
-		if (seen_folders.Insert(FoldPathCase(scan_folder.View())))
-		{
-			merged.NumOnDisk += scan.NumOnDisk;
-			merged.NumHashed += scan.NumHashed;
-			merged.NumRefreshed += scan.NumRefreshed;
-		}
+		merged.NumOnDisk += scan.NumOnDisk;
+		merged.NumHashed += scan.NumHashed;
+		merged.NumRefreshed += scan.NumRefreshed;
 	}
 
 	if (options.bFindMoves)

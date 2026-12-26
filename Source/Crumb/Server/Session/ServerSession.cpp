@@ -7,6 +7,7 @@
 
 #include <Core/Format.hpp>
 #include <Core/Utf8.hpp>
+#include <Crumb/Common/Content/ContentHasher.hpp>
 #include <Crumb/Common/Protocol/SubmitMessages.hpp>
 #include <Crumb/Common/Protocol/WireLimits.hpp>
 #include <Crumb/Server/Depot/Depot.hpp>
@@ -212,6 +213,13 @@ void ServerSession::SetUser(UserId user, StringView name, bool admin, StringView
 	mUser = user;
 	mUserName = name;
 	mLoginToken = token;
+	mLoginTokenHash.Unset();
+
+	if (const Optional<ContentHash> bytes = ContentHash::TryParse(token); bytes.HasValue())
+	{
+		mLoginTokenHash = HashContent(ConstByteView(reinterpret_cast<const std::byte*>(bytes->Bytes), ContentHash::kSize));
+	}
+
 	mbAdmin = admin;
 	mWorkspace.Unset();
 }
@@ -307,7 +315,9 @@ bool ServerSession::Serve(const Frame& request)
 
 	if (!refusal.HasValue() && route.Needs >= ERequestNeeds::Login)
 	{
-		DepotResult<UserId> valid = mContext.pDepot->ValidateToken(mLoginToken.View());
+		DepotResult<UserId> valid = mLoginTokenHash.HasValue()
+		                                ? mContext.pDepot->ValidateTokenHash(*mLoginTokenHash)
+		                                : mContext.pDepot->ValidateToken(mLoginToken.View());
 
 		if (!valid.has_value())
 		{

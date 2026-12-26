@@ -5,6 +5,7 @@
 
 #include <Crumb/Server/Maintenance/VerifyRoot.hpp>
 
+#include <Core/Containers/HashMap.hpp>
 #include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Crumb/Common/Content/ContentChunk.hpp>
@@ -59,7 +60,9 @@ Result<uint64> CheckDatabaseIntegrity(Depot& depot, const VerifyIssueCallback& o
 
 Result<bool> VerifyContent(
 	ChunkStore& store,
+	const HashSet<ContentHash>& valid_chunks,
 	const HashSet<ContentHash>& bad_chunks,
+	HashMap<ContentHash, Optional<uint64>>& chunk_meta_cache,
 	const ContentHash& content_id,
 	Statement& find_content,
 	Statement& read_chunks,
@@ -190,13 +193,28 @@ Result<bool> VerifyContent(
 
 	for (const ContentChunk& chunk : chunks)
 	{
-		find_chunk.Reset();
-		CR_TRY(find_chunk.BindBlob(1, DepotDetail::HashBlob(chunk.Hash)));
-		CR_TRY_ASSIGN(const bool has_meta, find_chunk.Step());
-		const uint64 meta_size = has_meta ? find_chunk.GetUInt64(0) : 0;
-		find_chunk.Reset();
+		Optional<uint64> meta_size;
 
-		if (!has_meta)
+		if (const auto cached = chunk_meta_cache.Find(chunk.Hash); cached != chunk_meta_cache.end())
+		{
+			meta_size = cached->Value;
+		}
+		else
+		{
+			find_chunk.Reset();
+			CR_TRY(find_chunk.BindBlob(1, DepotDetail::HashBlob(chunk.Hash)));
+			CR_TRY_ASSIGN(const bool has_meta, find_chunk.Step());
+
+			if (has_meta)
+			{
+				meta_size = find_chunk.GetUInt64(0);
+			}
+
+			find_chunk.Reset();
+			chunk_meta_cache.Insert(chunk.Hash, meta_size);
+		}
+
+		if (!meta_size.HasValue())
 		{
 			ok = false;
 			ReportIssue(
@@ -205,14 +223,14 @@ Result<bool> VerifyContent(
 				content_text,
 				Format("Chunk {} is missing from Chunks metadata", chunk.Hash));
 		}
-		else if (meta_size != chunk.Size)
+		else if (*meta_size != chunk.Size)
 		{
 			ok = false;
 			ReportIssue(
 				on_issue,
 				EVerifyIssueKind::IncompleteContent,
 				content_text,
-				Format("Chunk {} has metadata size {}, expected {}", chunk.Hash, meta_size, chunk.Size));
+				Format("Chunk {} has metadata size {}, expected {}", chunk.Hash, *meta_size, chunk.Size));
 		}
 
 		if (bad_chunks.Contains(chunk.Hash))
@@ -224,6 +242,11 @@ Result<bool> VerifyContent(
 				content_text,
 				Format("Chunk {} is damaged in the chunk store", chunk.Hash));
 
+			continue;
+		}
+
+		if (valid_chunks.Contains(chunk.Hash))
+		{
 			continue;
 		}
 
@@ -245,25 +268,29 @@ Result<bool> VerifyContent(
 
 } // namespace
 
-Result<VerifyStats> VerifyServerRoot(Depot& depot, ChunkStore& store, VerifyIssueCallback on_issue)
+Result<VerifyStats> VerifyServerRoot(Depot& depot, ChunkStore& store, VerifyIssueCallback on_issue, TaskSystem* tasks)
 {
 	VerifyStats stats;
 	CR_TRY_ASSIGN(stats.DatabaseIssues, CheckDatabaseIntegrity(depot, on_issue));
 
+	HashSet<ContentHash> valid_chunks;
 	HashSet<ContentHash> bad_chunks;
 	CR_TRY_ASSIGN(
 		const ChunkStoreVerifyStats store_stats,
-		store.Verify([&](const StoredChunkInfo& chunk, const Error& error) {
-			bad_chunks.Insert(chunk.Hash);
-			ReportIssue(
-				on_issue,
-				EVerifyIssueKind::BadChunk,
-				chunk.Hash.ToString(),
-				Format(
-					"{} chunk failed verification: {}",
-					chunk.Location == EChunkLocation::Small ? "Small" : "Loose",
-					error.Message()));
-		}));
+		store.Verify(
+			[&](const StoredChunkInfo& chunk, const Error& error) {
+				bad_chunks.Insert(chunk.Hash);
+				ReportIssue(
+					on_issue,
+					EVerifyIssueKind::BadChunk,
+					chunk.Hash.ToString(),
+					Format(
+						"{} chunk failed verification: {}",
+						chunk.Location == EChunkLocation::Small ? "Small" : "Loose",
+						error.Message()));
+			},
+			tasks,
+			[&](const ContentHash& hash) { valid_chunks.Insert(hash); }));
 
 	stats.ChunksVerified = store_stats.NumChunks;
 	stats.StoredBytes = store_stats.StoredBytes;
@@ -302,6 +329,7 @@ Result<VerifyStats> VerifyServerRoot(Depot& depot, ChunkStore& store, VerifyIssu
 			Statement read_chunks,
 			reader->Prepare("SELECT Idx, Chunk, Offset, Size FROM ContentChunks WHERE Content = ?1 ORDER BY Idx"));
 		CR_TRY_ASSIGN(Statement find_chunk, reader->Prepare("SELECT Size FROM Chunks WHERE Hash = ?1"));
+		HashMap<ContentHash, Optional<uint64>> chunk_meta_cache;
 
 		for (const ContentHash& content_id : referenced_contents)
 		{
@@ -309,7 +337,9 @@ Result<VerifyStats> VerifyServerRoot(Depot& depot, ChunkStore& store, VerifyIssu
 				const bool ok,
 				VerifyContent(
 					store,
+					valid_chunks,
 					bad_chunks,
+					chunk_meta_cache,
 					content_id,
 					find_content,
 					read_chunks,
@@ -326,7 +356,7 @@ Result<VerifyStats> VerifyServerRoot(Depot& depot, ChunkStore& store, VerifyIssu
 	return stats;
 }
 
-Result<VerifyStats> VerifyServerRoot(StringView root, VerifyIssueCallback on_issue)
+Result<VerifyStats> VerifyServerRoot(StringView root, VerifyIssueCallback on_issue, TaskSystem* tasks)
 {
 	Depot depot;
 	CR_TRY(depot.Open(root, 1));
@@ -334,7 +364,7 @@ Result<VerifyStats> VerifyServerRoot(StringView root, VerifyIssueCallback on_iss
 	ChunkStore store;
 	CR_TRY(store.Open(GetServerChunksFolder(root).View(), 1));
 
-	Result<VerifyStats> stats = VerifyServerRoot(depot, store, on_issue);
+	Result<VerifyStats> stats = VerifyServerRoot(depot, store, on_issue, tasks);
 	store.Close();
 	depot.Close();
 

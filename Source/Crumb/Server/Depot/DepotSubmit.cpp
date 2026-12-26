@@ -133,10 +133,10 @@ DepotResult<Array<String>> CheckPlanFiles(Span<const DepotSubmitFile> files, boo
 
 		if (with_chunks && !removes)
 		{
-			ChunkedContent content;
+			ChunkedContentView content;
 			content.Id = file.Content;
 			content.Size = file.Size;
-			content.Chunks = file.Chunks;
+			content.Chunks = Span<const ContentChunk>(file.Chunks.Data(), file.Chunks.Size());
 			CR_TRY(ValidateChunkedContent(content));
 		}
 
@@ -782,17 +782,22 @@ DepotResult<DepotBeginResult> Depot::BeginSubmit(const DepotSubmitPlan& plan)
 
 	DatabasePool::ReaderAccess reader = mPool.AcquireReader();
 	CR_TRY_ASSIGN(Statement has_chunk, reader->Prepare("SELECT 1 FROM Chunks WHERE Hash = ?1"));
-	HashSet<ContentHash> missing;
+	HashSet<ContentHash> checked;
 
 	for (const ChunkedContentView& content : contents)
 	{
 		for (const ContentChunk& chunk : content.Chunks)
 		{
+			if (!checked.Insert(chunk.Hash))
+			{
+				continue;
+			}
+
 			has_chunk.Reset();
 			CR_TRY(has_chunk.BindBlob(1, HashBlob(chunk.Hash)));
 			CR_TRY_ASSIGN(const bool found, has_chunk.Step());
 
-			if (!found && missing.Insert(chunk.Hash))
+			if (!found)
 			{
 				result.MissingChunks.PushBack(chunk.Hash);
 			}

@@ -123,4 +123,11 @@ void ThreadSleep(uint32 milliseconds)
 	std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
 }
 
+uint32 GetHardwareThreadCount()
+{
+	const uint32 count = std::thread::hardware_concurrency();
+
+	return count == 0 ? 4u : count;
+}
+
 } // namespace CR

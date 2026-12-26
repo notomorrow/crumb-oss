@@ -5,7 +5,10 @@
 
 #include <Crumb/Common/Database/Statement.hpp>
 
+#include <Core/Containers/Array.hpp>
 #include <Core/Format.hpp>
+#include <Core/Hash.hpp>
+#include <Crumb/Common/Database/DatabaseStatementCache.hpp>
 
 #include <sqlite3.h>
 
@@ -22,11 +25,103 @@ constexpr char kEmptyValue[1] = {};
 
 } // namespace
 
-Statement::Statement(sqlite3_stmt* handle, sqlite3* database) : mpHandle(handle), mpDatabase(database) {}
+void DatabaseStatementCache::Retain()
+{
+	mRefCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DatabaseStatementCache::Release()
+{
+	if (mRefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+	{
+		ClearAndDeactivate();
+		delete this;
+	}
+}
+
+sqlite3_stmt* DatabaseStatementCache::Take(StringView sql, String& out_sql)
+{
+	if (!mbActive || mEntries.IsEmpty())
+	{
+		return nullptr;
+	}
+
+	const uint64 hash = HashBytes(sql.Data(), sql.Size());
+
+	for (size_t index = mEntries.Size(); index > 0; --index)
+	{
+		Entry& entry = mEntries[index - 1];
+
+		if (entry.Hash == hash && entry.Sql.View() == sql)
+		{
+			sqlite3_stmt* handle = entry.pHandle;
+			out_sql = std::move(entry.Sql);
+			mEntries.EraseAt(index - 1);
+
+			return handle;
+		}
+	}
+
+	return nullptr;
+}
+
+void DatabaseStatementCache::Return(String&& sql, sqlite3_stmt* handle)
+{
+	if (handle == nullptr)
+	{
+		return;
+	}
+
+	if (!mbActive || sql.IsEmpty())
+	{
+		(void)sqlite3_finalize(handle);
+
+		return;
+	}
+
+	(void)sqlite3_reset(handle);
+	(void)sqlite3_clear_bindings(handle);
+
+	if (mEntries.Size() >= kMaxEntries)
+	{
+		(void)sqlite3_finalize(mEntries[0].pHandle);
+		mEntries.EraseAt(0);
+	}
+
+	const uint64 hash = HashBytes(sql.Data(), sql.Size());
+	mEntries.PushBack(Entry{hash, std::move(sql), handle});
+}
+
+void DatabaseStatementCache::Clear()
+{
+	for (Entry& entry : mEntries)
+	{
+		(void)sqlite3_finalize(entry.pHandle);
+	}
+
+	mEntries.Clear();
+}
+
+void DatabaseStatementCache::ClearAndDeactivate()
+{
+	mbActive = false;
+	Clear();
+}
+
+Statement::Statement(sqlite3_stmt* handle, sqlite3* database, DatabaseStatementCache* cache, String sql)
+	: mpHandle(handle), mpDatabase(database), mpCache(cache), mCachedSql(std::move(sql))
+{
+	if (mpCache != nullptr)
+	{
+		mpCache->Retain();
+	}
+}
 
 Statement::Statement(Statement&& other) noexcept
 	: mpHandle(std::exchange(other.mpHandle, nullptr)),
-	  mpDatabase(std::exchange(other.mpDatabase, nullptr))
+	  mpDatabase(std::exchange(other.mpDatabase, nullptr)),
+	  mpCache(std::exchange(other.mpCache, nullptr)),
+	  mCachedSql(std::move(other.mCachedSql))
 {
 }
 
@@ -34,9 +129,11 @@ Statement& Statement::operator=(Statement&& other) noexcept
 {
 	if (this != &other)
 	{
-		(void)sqlite3_finalize(mpHandle);
+		Release();
 		mpHandle = std::exchange(other.mpHandle, nullptr);
 		mpDatabase = std::exchange(other.mpDatabase, nullptr);
+		mpCache = std::exchange(other.mpCache, nullptr);
+		mCachedSql = std::move(other.mCachedSql);
 	}
 
 	return *this;
@@ -44,7 +141,26 @@ Statement& Statement::operator=(Statement&& other) noexcept
 
 Statement::~Statement()
 {
-	(void)sqlite3_finalize(mpHandle);
+	Release();
+}
+
+void Statement::Release()
+{
+	sqlite3_stmt* handle = std::exchange(mpHandle, nullptr);
+	DatabaseStatementCache* cache = std::exchange(mpCache, nullptr);
+	mpDatabase = nullptr;
+
+	if (cache != nullptr)
+	{
+		cache->Return(std::move(mCachedSql), handle);
+		cache->Release();
+	}
+	else if (handle != nullptr)
+	{
+		(void)sqlite3_finalize(handle);
+	}
+
+	mCachedSql.Clear();
 }
 
 StringView Statement::GetSql() const

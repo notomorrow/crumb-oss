@@ -5,6 +5,10 @@
 
 #include <Core/Utf8.hpp>
 
+#include <Core/Memory/Memory.hpp>
+
+#include <cstring>
+
 namespace CR {
 
 bool ReadUtf8CodePoint(StringView text, size_t& index, uint32& out_code_point)
@@ -115,12 +119,32 @@ bool AppendUtf8CodePoint(uint32 code_point, String& out_text)
 
 bool IsValidUtf8(StringView text)
 {
+	const char* data = text.Data();
+	const size_t size = text.Size();
 	size_t index = 0;
 	uint32 code_point = 0;
 
-	while (index < text.Size())
+	while (index < size)
 	{
-		if (!ReadUtf8CodePoint(text, index, code_point))
+		while (index + sizeof(uint64) <= size)
+		{
+			uint64 word = 0;
+			Memory::Copy<void>(&word, data + index, sizeof(uint64));
+
+			if ((word & 0x8080808080808080ull) != 0)
+			{
+				break;
+			}
+
+			index += sizeof(uint64);
+		}
+
+		while (index < size && static_cast<uint8>(data[index]) < 0x80)
+		{
+			++index;
+		}
+
+		if (index < size && !ReadUtf8CodePoint(text, index, code_point))
 		{
 			return false;
 		}
@@ -131,7 +155,7 @@ bool IsValidUtf8(StringView text)
 
 bool HasNullCharacter(StringView text)
 {
-	return text.Find(StringView("\0", 1)) != kInvalidIndex;
+	return !text.IsEmpty() && std::memchr(text.Data(), '\0', text.Size()) != nullptr;
 }
 
 StringView TruncateUtf8(StringView text, size_t max_bytes)

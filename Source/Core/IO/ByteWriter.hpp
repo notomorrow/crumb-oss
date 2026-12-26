@@ -53,6 +53,24 @@ public:
 		mBuffer.SetSize(0);
 	}
 
+	void Reserve(size_t capacity)
+	{
+		if (capacity > mBuffer.GetCapacity())
+		{
+			mBuffer.SetCapacity(capacity);
+		}
+	}
+
+	void Skip(size_t count)
+	{
+		mBuffer.SetSize(mBuffer.Size() + count, false);
+	}
+
+	void WriteAt(size_t offset, const void* data, size_t count)
+	{
+		mBuffer.Write(count, offset, data);
+	}
+
 	void Write(const void* data, size_t count)
 	{
 		mBuffer.InsertRaw(data, count);

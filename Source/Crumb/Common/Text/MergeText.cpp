@@ -5,10 +5,12 @@
 
 #include <Crumb/Common/Text/MergeText.hpp>
 
+#include <Core/Memory/Memory.hpp>
 #include <Crumb/Common/Text/LineInterner.hpp>
 #include <Crumb/Common/Text/TextLines.hpp>
 
 #include <algorithm>
+#include <cstring>
 
 namespace CR {
 
@@ -49,6 +51,23 @@ int64 GetDeltaAfter(const DiffEdit& edit)
 	return static_cast<int64>(edit.OtherStart + edit.OtherCount) - static_cast<int64>(edit.BaseStart + edit.BaseCount);
 }
 
+String FormatMergedSingle(StringView text, ELineEndings line_endings)
+{
+	if (ResolveLineEndings(line_endings) == ELineEndings::LF)
+	{
+		return NormalizeLineEndings(text);
+	}
+
+	if (HasCrLf(text))
+	{
+		const String normalized = NormalizeLineEndings(text);
+
+		return ConvertLineEndings(normalized.View(), ELineEndings::CRLF);
+	}
+
+	return ConvertLineEndings(text, ELineEndings::CRLF);
+}
+
 class MergeWriter
 {
 public:
@@ -74,6 +93,63 @@ public:
 
 	void WriteLines(const TextLines& lines, size_t start, size_t end)
 	{
+		if (start >= end)
+		{
+			return;
+		}
+
+		const StringView slice = lines.GetRange(start, end);
+		const bool last_has_newline = lines.HasNewline(end - 1);
+
+		if (mLineEnding.Size() == 1 && !HasCrLf(slice))
+		{
+			if (mbLineOpen)
+			{
+				mOut.Append(mLineEnding);
+			}
+
+			mOut.Append(slice);
+			mbLineOpen = !last_has_newline;
+			mLineCount += end - start;
+
+			return;
+		}
+
+		if (mLineEnding.Size() == 2 && std::memchr(slice.Data(), '\r', slice.Size()) == nullptr)
+		{
+			if (mbLineOpen)
+			{
+				mOut.Append(mLineEnding);
+			}
+
+			const size_t newlines = (end - start) - (last_has_newline ? 0 : 1);
+			char* out = mOut.AppendUninitialized(slice.Size() + newlines);
+			size_t cursor = 0;
+
+			while (cursor < slice.Size())
+			{
+				const void* found = std::memchr(slice.Data() + cursor, '\n', slice.Size() - cursor);
+
+				if (found == nullptr)
+				{
+					Memory::Copy(out, slice.Data() + cursor, slice.Size() - cursor);
+					break;
+				}
+
+				const size_t line_feed = static_cast<size_t>(static_cast<const char*>(found) - slice.Data());
+				Memory::Copy(out, slice.Data() + cursor, line_feed - cursor);
+				out += line_feed - cursor;
+				*out++ = '\r';
+				*out++ = '\n';
+				cursor = line_feed + 1;
+			}
+
+			mbLineOpen = !last_has_newline;
+			mLineCount += end - start;
+
+			return;
+		}
+
 		for (size_t index = start; index < end; ++index)
 		{
 			WriteLine(lines.GetContent(index), lines.HasNewline(index));
@@ -116,7 +192,18 @@ private:
 
 MergeResult MergeText(StringView base, StringView yours, StringView theirs, const MergeSettings& settings)
 {
+	if (yours == base)
+	{
+		return MergeResult{FormatMergedSingle(theirs, settings.LineEndings), {}};
+	}
+
+	if (theirs == base || yours == theirs)
+	{
+		return MergeResult{FormatMergedSingle(yours, settings.LineEndings), {}};
+	}
+
 	LineInterner interner;
+	interner.Reserve((std::max({base.Size(), yours.Size(), theirs.Size()}) / 32) + 16);
 	const TextLines base_lines(base, interner, true);
 	const TextLines yours_lines(yours, interner, true);
 	const TextLines theirs_lines(theirs, interner, true);

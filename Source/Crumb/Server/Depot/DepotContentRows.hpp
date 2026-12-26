@@ -22,6 +22,7 @@ struct ChunkedContentView
 	Span<const ContentChunk> Chunks;
 };
 
+DepotResult<> ValidateChunkedContent(const ChunkedContentView& content);
 DepotResult<> ValidateChunkedContent(const ChunkedContent& content);
 
 DepotResult<> InsertContents(Database& writer, Span<const ChunkedContentView> contents);

@@ -47,11 +47,16 @@ size_t FindCrLf(StringView text, size_t start)
 	return kInvalidIndex;
 }
 
-size_t CopyNormalized(StringView text, char* out)
+size_t CopyNormalized(StringView text, char* out, size_t first_pair)
 {
-	size_t written = 0;
-	size_t start = 0;
-	size_t pair = FindCrLf(text, 0);
+	if (out != text.Data() && first_pair != 0)
+	{
+		Memory::Copy(out, text.Data(), first_pair);
+	}
+
+	size_t written = first_pair;
+	size_t start = first_pair + 1;
+	size_t pair = FindCrLf(text, start);
 
 	while (pair != kInvalidIndex)
 	{
@@ -103,7 +108,7 @@ String NormalizeLineEndings(StringView text)
 
 	String result;
 	char* out = result.AppendUninitialized(text.Size());
-	const size_t written = CopyNormalized(text, out);
+	const size_t written = CopyNormalized(text, out, first_pair);
 	result.Truncate(written);
 
 	return result;
@@ -111,18 +116,20 @@ String NormalizeLineEndings(StringView text)
 
 void NormalizeLineEndingsInPlace(String& text)
 {
-	if (!HasCrLf(text.View()))
+	const size_t first_pair = FindCrLf(text.View(), 0);
+
+	if (first_pair == kInvalidIndex)
 	{
 		return;
 	}
 
-	const size_t written = CopyNormalized(text.View(), text.Data());
+	const size_t written = CopyNormalized(text.View(), text.Data(), first_pair);
 	text.Truncate(written);
 }
 
 String ConvertLineEndings(StringView text, ELineEndings line_endings)
 {
-	if (ResolveLineEndings(line_endings) == ELineEndings::LF)
+	if (ResolveLineEndings(line_endings) == ELineEndings::LF || text.IsEmpty())
 	{
 		return String(text);
 	}
@@ -136,13 +143,12 @@ String ConvertLineEndings(StringView text, ELineEndings line_endings)
 		line_feed = FindByte(text, '\n', line_feed + 1);
 	}
 
-	String result;
-
-	if (text.IsEmpty())
+	if (line_feeds == 0)
 	{
-		return result;
+		return String(text);
 	}
 
+	String result;
 	char* out = result.AppendUninitialized(text.Size() + line_feeds);
 	size_t start = 0;
 	line_feed = FindByte(text, '\n', 0);

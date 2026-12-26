@@ -18,6 +18,7 @@ namespace {
 Array<size_t> FindLineStarts(StringView text)
 {
 	Array<size_t> starts;
+	starts.Reserve(text.Size() / 32 + 2);
 	size_t start = 0;
 
 	while (start < text.Size())
@@ -77,6 +78,15 @@ String FormatUnifiedDiff(StringView base, StringView other, Span<const DiffEdit>
 	const Array<size_t> other_starts = FindLineStarts(other);
 	const size_t base_count = base_starts.Size() - 1;
 	const size_t context = std::min(settings.ContextLines, base_count);
+
+	size_t estimated = settings.BaseLabel.Size() + settings.OtherLabel.Size() + 16 + edits.Size() * 64;
+
+	for (const DiffEdit& edit : edits)
+	{
+		estimated += (edit.BaseCount + edit.OtherCount + context * 2) * 48;
+	}
+
+	out.Reserve(estimated);
 
 	out.Append("--- ");
 	out.Append(settings.BaseLabel);

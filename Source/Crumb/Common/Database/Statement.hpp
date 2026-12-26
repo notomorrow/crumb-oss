@@ -6,6 +6,7 @@
 #pragma once
 
 #include <Core/Containers/Span.hpp>
+#include <Core/Containers/String.hpp>
 #include <Core/Containers/StringView.hpp>
 #include <Core/Macros.hpp>
 #include <Core/Result.hpp>
@@ -19,6 +20,8 @@ struct sqlite3;
 struct sqlite3_stmt;
 
 namespace CR {
+
+class DatabaseStatementCache;
 
 template <typename T>
 concept IsStrictId = std::is_scoped_enum_v<T> && std::same_as<std::underlying_type_t<T>, uint64>;
@@ -131,12 +134,16 @@ public:
 private:
 	friend class Database;
 
-	Statement(sqlite3_stmt* handle, sqlite3* database);
+	Statement(sqlite3_stmt* handle, sqlite3* database, DatabaseStatementCache* cache = nullptr, String sql = {});
+
+	void Release();
 
 	Result<> CheckBind(int32 code, int32 index) const;
 
 	sqlite3_stmt* mpHandle = nullptr;
 	sqlite3* mpDatabase = nullptr;
+	DatabaseStatementCache* mpCache = nullptr;
+	String mCachedSql;
 };
 
 } // namespace CR

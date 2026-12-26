@@ -14,6 +14,7 @@ namespace CR {
 class LineInterner
 {
 public:
+	void Reserve(size_t expected_lines);
 	uint32 Intern(StringView content, bool has_newline);
 
 	size_t GetCount() const
@@ -31,6 +32,7 @@ private:
 	};
 
 	void Grow();
+	void GrowTo(size_t slot_count);
 
 	Array<Entry> mEntries;
 	Array<uint32> mSlots;

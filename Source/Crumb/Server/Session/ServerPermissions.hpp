@@ -32,11 +32,18 @@ public:
 	
 	DepotResult<> Check(StringView stream_root, StringView stream_path, EPathAccess access) const;
 
-	
+	DepotResult<> CheckWithFoldedRoot(
+		StringView stream_root,
+		StringView folded_stream_root,
+		StringView stream_path,
+		EPathAccess access) const;
+
 	bool MayList(StringView stream_root, StringView stream_path) const;
 
-	
-	
+	bool MayListWithFoldedRoot(StringView folded_stream_root, StringView stream_path) const;
+
+	bool MayListFolded(StringView folded_stream_root, StringView folded_stream_path) const;
+
 	bool HasUnrestrictedRead(StringView stream_root) const;
 
 private:

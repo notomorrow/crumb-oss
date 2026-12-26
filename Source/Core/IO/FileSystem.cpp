@@ -5,7 +5,6 @@
 
 #include <Core/IO/FileSystem.hpp>
 
-#include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Core/Function.hpp>
 #include <Core/IO/Path.hpp>
@@ -159,10 +158,20 @@ DWORD RenameWithPosixSemantics(const wchar_t* from, const wchar_t* to)
 
 	const size_t name_size = std::wcslen(to);
 	const size_t info_size = offsetof(FILE_RENAME_INFO, FileName) + (name_size + 1) * sizeof(wchar_t);
-	Array<uint64> storage;
-	storage.Resize((info_size + sizeof(uint64) - 1) / sizeof(uint64), 0);
+	uint64 stack_storage[128];
+	Array<uint64> heap_storage;
+	FILE_RENAME_INFO* info = nullptr;
 
-	FILE_RENAME_INFO* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.Data());
+	if (info_size <= sizeof(stack_storage))
+	{
+		info = reinterpret_cast<FILE_RENAME_INFO*>(stack_storage);
+	}
+	else
+	{
+		heap_storage.Resize((info_size + sizeof(uint64) - 1) / sizeof(uint64), 0);
+		info = reinterpret_cast<FILE_RENAME_INFO*>(heap_storage.Data());
+	}
+
 	const DWORD flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
 	info->Flags = flags | kRenameFlagIgnoreReadOnlyAttribute;
 	info->RootDirectory = nullptr;
@@ -334,7 +343,7 @@ Result<> MoveWithoutReplacing(StringView from, StringView to)
 	return {};
 }
 
-Result<> RenameFile(StringView from, StringView to)
+Result<> RenameFile(StringView from, StringView to, bool sync_parent)
 {
 	CR_TRY(CheckPath(from));
 	CR_TRY(CheckPath(to));
@@ -360,8 +369,10 @@ Result<> RenameFile(StringView from, StringView to)
 			(void)SetFileAttributesW(wide_to.Data(), target_attributes & ~DWORD(FILE_ATTRIBUTE_READONLY));
 		}
 
+		const DWORD move_flags =
+			MOVEFILE_REPLACE_EXISTING | (sync_parent ? DWORD(MOVEFILE_WRITE_THROUGH) : DWORD(0));
 		last_error = RetryWhileInUse([&] {
-			return MoveFileExW(wide_from.Data(), wide_to.Data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+			return MoveFileExW(wide_from.Data(), wide_to.Data(), move_flags) != 0;
 		});
 	}
 
@@ -378,6 +389,11 @@ Result<> RenameFile(StringView from, StringView to)
 	if (error)
 	{
 		return Error(Format("Can't move {} to {}", from, to));
+	}
+
+	if (!sync_parent)
+	{
+		return {};
 	}
 
 	String folder;
@@ -538,7 +554,6 @@ bool WalkFiles(
 	};
 
 	Array<PendingFolder> pending;
-	HashSet<String> visited;
 	pending.PushBack(PendingFolder{NormalizeSlashes(root), String()});
 	bool complete = true;
 
@@ -549,15 +564,6 @@ bool WalkFiles(
 		const std::filesystem::path folder_path = ToPath(folder.Path.View());
 
 		std::error_code error;
-		const std::filesystem::path real = std::filesystem::canonical(folder_path, error);
-		String real_text;
-
-		if (!error && TryToText(real, real_text) && !visited.Insert(std::move(real_text)))
-		{
-			continue;
-		}
-
-		error.clear();
 		std::filesystem::directory_iterator iterator(folder_path, error);
 
 		if (error)
@@ -581,15 +587,17 @@ bool WalkFiles(
 				continue;
 			}
 
-			String path = JoinPath(folder.Path.View(), name.View());
-			String relative_path = folder.RelativePath.IsEmpty() ? name : JoinPath(folder.RelativePath.View(), name.View());
+			const std::filesystem::file_type type = iterator->symlink_status(entry_error).type();
 
-			if (iterator->is_symlink(entry_error))
+			if (entry_error || IsLinkType(type))
 			{
 				continue;
 			}
 
-			if (iterator->is_directory(entry_error))
+			String path = JoinPath(folder.Path.View(), name.View());
+			String relative_path = folder.RelativePath.IsEmpty() ? name : JoinPath(folder.RelativePath.View(), name.View());
+
+			if (type == std::filesystem::file_type::directory)
 			{
 				if (enters_folder(relative_path.View()))
 				{
@@ -599,7 +607,7 @@ bool WalkFiles(
 				continue;
 			}
 
-			if (!iterator->is_regular_file(entry_error))
+			if (type != std::filesystem::file_type::regular)
 			{
 				continue;
 			}
@@ -1107,7 +1115,9 @@ Result<> ReadFileHeaderAndBody(
 	return {};
 }
 
-Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView second)
+namespace {
+
+Result<> WriteFileInternal(StringView path, ConstByteView first, ConstByteView second, bool flush)
 {
 	CR_TRY(CheckPath(path));
 
@@ -1120,7 +1130,7 @@ Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView se
 		return Error(Format("Can't create {}", path));
 	}
 
-	const bool ok = WriteAll(file, first) && WriteAll(file, second) && FlushFileBuffers(file) != 0;
+	const bool ok = WriteAll(file, first) && WriteAll(file, second) && (!flush || FlushFileBuffers(file) != 0);
 	CloseHandle(file);
 #else
 	const String text(path);
@@ -1131,7 +1141,7 @@ Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView se
 		return Error(Format("Could not create {}", path));
 	}
 
-	const bool ok = WriteAll(file, first) && WriteAll(file, second) && fsync(file) == 0;
+	const bool ok = WriteAll(file, first) && WriteAll(file, second) && (!flush || fsync(file) == 0);
 	(void)close(file);
 #endif
 
@@ -1141,6 +1151,18 @@ Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView se
 	}
 
 	return {};
+}
+
+} // namespace
+
+Result<> WriteFileBytes(StringView path, ConstByteView first, ConstByteView second)
+{
+	return WriteFileInternal(path, first, second, false);
+}
+
+Result<> WriteFileFlushed(StringView path, ConstByteView first, ConstByteView second)
+{
+	return WriteFileInternal(path, first, second, true);
 }
 
 Result<> WriteFileAtomically(StringView path, ConstByteView first, ConstByteView second)

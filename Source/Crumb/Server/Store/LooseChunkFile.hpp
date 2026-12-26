@@ -10,6 +10,7 @@
 #include <Core/Memory/ByteBuffer.hpp>
 #include <Core/Result.hpp>
 #include <Core/Types.hpp>
+#include <Core/Utilities/Optional.hpp>
 #include <Crumb/Common/Content/ChunkCodec.hpp>
 
 namespace CR {
@@ -38,5 +39,7 @@ struct LooseChunkContents
 Result<> WriteLooseChunkFile(StringView path, EChunkCodec codec, uint32 size, ConstByteView encoded);
 
 Result<LooseChunkContents> ReadLooseChunkFile(StringView path, uint32 max_encoded_size);
+
+Result<Optional<LooseChunkContents>> TryReadLooseChunkFile(StringView path, uint32 max_encoded_size);
 
 } // namespace CR

@@ -77,6 +77,7 @@ Result<void> ResolveApplet::Run()
 	options.CurrentFolder = current.View();
 	options.Mode = mode;
 	options.MergeTool = merge_tool.View();
+	options.pTasks = GetTaskSystem();
 	CR_TRY_ASSIGN(const ResolveFilesResult result, FromClient(ResolveFiles(workspace, connection, options)));
 	const Array<OutputLine> lines = DescribeResolveResult(result);
 	CR_TRY(WriteOutputLines(Span<const OutputLine>(lines.Data(), lines.Size())));

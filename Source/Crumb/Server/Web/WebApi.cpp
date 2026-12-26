@@ -5,6 +5,7 @@
 
 #include <Crumb/Server/Web/WebApi.hpp>
 
+#include <Core/Containers/HashMap.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/Path.hpp>
 #include <Core/Json/JSON.hpp>
@@ -576,21 +577,6 @@ String NormalizeDirPrefix(StringView raw)
 	return out;
 }
 
-bool StartsWithIgnoreCase(StringView text, StringView prefix)
-{
-	if (prefix.IsEmpty())
-	{
-		return true;
-	}
-
-	if (text.Size() < prefix.Size())
-	{
-		return false;
-	}
-
-	return FoldPathCase(text.Substring(0, prefix.Size())).View() == FoldPathCase(prefix).View();
-}
-
 } // namespace
 
 WebApi::WebApi(Depot& depot, ChunkStore& store, const WebApiSettings& settings)
@@ -1000,10 +986,11 @@ bool WebApi::Handle(const HttpRequest& request, HttpResponseWriter& response) co
 		if (sub == "diff")
 		{
 			const StringView only_path = TrimSlashes(request.FindQuery("path").Trimmed());
+			const String folded_only_path = only_path.IsEmpty() ? String() : FoldPathCase(only_path);
 			const size_t context = ParseContextLines(request);
 			Array<DepotRevision> revisions;
 			DepotResult<DepotChange> described = mDepot.DescribeChange(change_id, [&](const DepotRevision& rev) -> Result<> {
-				if (only_path.IsEmpty() || FoldPathCase(rev.Path.View()).View() == FoldPathCase(only_path).View())
+				if (folded_only_path.IsEmpty() || FoldPathCase(rev.Path.View()).View() == folded_only_path.View())
 				{
 					revisions.PushBack(rev);
 				}
@@ -1105,19 +1092,36 @@ bool WebApi::Handle(const HttpRequest& request, HttpResponseWriter& response) co
 		struct FolderSummary
 		{
 			String Name;
+			String FoldedName;
 			String Path;
 			uint64 FileCount = 0;
 			ChangeId LatestChange = {};
 		};
 
 		Array<FolderSummary> folders;
+		HashMap<String, size_t> folder_index;
 		JSONArray files;
 
-		DepotFileFilter filter;
-		DepotResult<ChangeId> listed_change = mDepot.ForEachFileAt(stream.Id, at_change, filter, [&](const DepotRevision& rev) -> Result<> {
-			if (!folded_dir.IsEmpty() && !StartsWithIgnoreCase(rev.Path.View(), dir_prefix.View()))
+		Array<PathPattern> dir_patterns;
+
+		if (!dir_prefix.IsEmpty())
+		{
+			if (Result<PathPattern> parsed = PathPattern::Parse(Format("{}...", dir_prefix.View()).View()); parsed.has_value())
 			{
-				return {};
+				dir_patterns.PushBack(std::move(*parsed));
+			}
+		}
+
+		DepotFileFilter filter;
+		filter.Patterns = Span<const PathPattern>(dir_patterns.Data(), dir_patterns.Size());
+		DepotResult<ChangeId> listed_change = mDepot.ForEachFileAt(stream.Id, at_change, filter, [&](const DepotRevision& rev) -> Result<> {
+			if (!folded_dir.IsEmpty())
+			{
+				if (rev.Path.Size() < dir_prefix.Size() ||
+				    FoldPathCase(rev.Path.View().Substring(0, dir_prefix.Size())).View() != folded_dir.View())
+				{
+					return {};
+				}
 			}
 
 			const StringView rest = rev.Path.View().Substring(dir_prefix.Size());
@@ -1144,34 +1148,28 @@ bool WebApi::Handle(const HttpRequest& request, HttpResponseWriter& response) co
 			if (slash != kInvalidIndex)
 			{
 				const StringView folder_name = rest.Substring(0, slash);
-				const String folder_folded = FoldPathCase(folder_name);
-				FolderSummary* existing = nullptr;
+				String folder_folded = FoldPathCase(folder_name);
 
-				for (FolderSummary& entry : folders)
+				if (const auto found = folder_index.Find(folder_folded); found != folder_index.end())
 				{
-					if (FoldPathCase(entry.Name.View()).View() == folder_folded.View())
+					FolderSummary& existing = folders[found->Value];
+					++existing.FileCount;
+
+					if (rev.Change > existing.LatestChange)
 					{
-						existing = &entry;
-						break;
+						existing.LatestChange = rev.Change;
 					}
-				}
-
-				if (existing == nullptr)
-				{
-					FolderSummary& added = folders.EmplaceBack();
-					added.Name = String(folder_name);
-					added.Path = Format("{}{}", dir_prefix.View(), folder_name);
-					added.FileCount = 1;
-					added.LatestChange = rev.Change;
 				}
 				else
 				{
-					++existing->FileCount;
-
-					if (rev.Change > existing->LatestChange)
-					{
-						existing->LatestChange = rev.Change;
-					}
+					const size_t slot = folders.Size();
+					folder_index.Insert(folder_folded, slot);
+					FolderSummary& added = folders.EmplaceBack();
+					added.Name = String(folder_name);
+					added.FoldedName = std::move(folder_folded);
+					added.Path = Format("{}{}", dir_prefix.View(), folder_name);
+					added.FileCount = 1;
+					added.LatestChange = rev.Change;
 				}
 
 				return {};
@@ -1190,7 +1188,7 @@ bool WebApi::Handle(const HttpRequest& request, HttpResponseWriter& response) co
 		}
 
 		std::sort(folders.begin(), folders.end(), [](const FolderSummary& a, const FolderSummary& b) {
-			return FoldPathCase(a.Name.View()).View() < FoldPathCase(b.Name.View()).View();
+			return a.FoldedName.View() < b.FoldedName.View();
 		});
 
 		JSONArray folder_list;

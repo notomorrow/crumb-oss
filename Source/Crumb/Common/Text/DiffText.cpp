@@ -394,7 +394,13 @@ Array<DiffEdit> SlideEditsDown(const Array<DiffEdit>& edits, Span<const uint32> 
 
 Array<DiffEdit> DiffText(StringView base, StringView other, const DiffSettings& settings)
 {
+	if (base == other)
+	{
+		return {};
+	}
+
 	LineInterner interner;
+	interner.Reserve((std::max(base.Size(), other.Size()) / 32) + 16);
 	const TextLines base_lines(base, interner, settings.bIgnoreLineEndingStyle);
 	const TextLines other_lines(other, interner, settings.bIgnoreLineEndingStyle);
 
@@ -419,6 +425,12 @@ Array<DiffEdit> DiffLines(Span<const uint32> base, Span<const uint32> other, siz
 
 	const Span<const uint32> base_middle = base.Slice(prefix, base.Size() - prefix - suffix);
 	const Span<const uint32> other_middle = other.Slice(prefix, other.Size() - prefix - suffix);
+
+	if (base_middle.IsEmpty() && other_middle.IsEmpty())
+	{
+		return {};
+	}
+
 	Array<uint8> base_changed(base_middle.Size(), 0);
 	Array<uint8> other_changed(other_middle.Size(), 0);
 
@@ -449,6 +461,10 @@ Array<DiffEdit> DiffLines(Span<const uint32> base, Span<const uint32> other, siz
 	Array<size_t> base_origins;
 	Array<uint32> other_kept;
 	Array<size_t> other_origins;
+	base_kept.Reserve(base_middle.Size());
+	base_origins.Reserve(base_middle.Size());
+	other_kept.Reserve(other_middle.Size());
+	other_origins.Reserve(other_middle.Size());
 	KeepSharedLines(base_middle, present_in_other, Span<uint8>(base_changed), base_kept, base_origins);
 	KeepSharedLines(other_middle, present_in_base, Span<uint8>(other_changed), other_kept, other_origins);
 

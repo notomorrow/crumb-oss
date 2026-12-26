@@ -81,7 +81,7 @@ public:
 private:
 	static void Read(ChunkStore& store, CheckedChunk& chunk)
 	{
-		chunk.Bytes = store.GetDecoded(chunk.pChunk->Hash);
+		chunk.Bytes = store.GetDecodedUnchecked(chunk.pChunk->Hash);
 	}
 
 	void Fill(CheckBatch& batch)

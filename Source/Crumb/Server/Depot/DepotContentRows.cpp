@@ -17,7 +17,7 @@ constexpr StringView kContentChunkHashes = "SELECT Chunk FROM ContentChunks WHER
 
 } // namespace
 
-DepotResult<> ValidateChunkedContent(const ChunkedContent& content)
+DepotResult<> ValidateChunkedContent(const ChunkedContentView& content)
 {
 	if (content.Chunks.IsEmpty())
 	{
@@ -67,6 +67,16 @@ DepotResult<> ValidateChunkedContent(const ChunkedContent& content)
 	}
 
 	return {};
+}
+
+DepotResult<> ValidateChunkedContent(const ChunkedContent& content)
+{
+	ChunkedContentView view;
+	view.Id = content.Id;
+	view.Size = content.Size;
+	view.Chunks = Span<const ContentChunk>(content.Chunks.Data(), content.Chunks.Size());
+
+	return ValidateChunkedContent(view);
 }
 
 DepotResult<> InsertContents(Database& writer, Span<const ChunkedContentView> contents)

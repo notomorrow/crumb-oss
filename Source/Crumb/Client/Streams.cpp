@@ -6,8 +6,8 @@
 #include <Crumb/Client/Streams.hpp>
 
 #include <Core/Containers/HashMap.hpp>
+#include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
-#include <Core/IO/File.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/IO/Path.hpp>
 #include <Crumb/Client/AddFiles.hpp>
@@ -17,79 +17,11 @@
 #include <Crumb/Client/History.hpp>
 #include <Crumb/Client/ManageWorkspaces.hpp>
 #include <Crumb/Client/Transfer.hpp>
+#include <Crumb/Client/Workspace/ChunkCache.hpp>
 #include <Crumb/Client/Workspace/Workspace.hpp>
 #include <Crumb/Common/Depot/DepotPath.hpp>
-#include <Crumb/Common/Text/LineEndings.hpp>
 
 namespace CR {
-
-namespace {
-
-Result<> WriteStreamFileToWorkspace(
-	const Workspace& workspace,
-	Connection& connection,
-	const FileRecord& source)
-{
-	CR_TRY_ASSIGN(const String local, workspace.ToLocalPath(source.StreamPath.View()));
-	const StringView folder = FolderOf(local.View());
-
-	if (!folder.IsEmpty())
-	{
-		CR_TRY(CreateFolders(folder));
-	}
-
-	const bool to_crlf = source.Type.Base == EFileTypeBase::Text &&
-	                     ResolveLineEndings(workspace.GetConfig().LineEndings) == ELineEndings::CRLF;
-	const String temp = workspace.MakeTempPath();
-	File file;
-	CR_TRY(file.Open(temp.View(), File::EModType::Write, File::EDataType::Binary));
-	ClientResult<DownloadStats> read = ReadContent(connection, nullptr, source.ContentId, source.Size, [&](ConstByteView bytes) -> Result<> {
-		if (!to_crlf)
-		{
-			return file.WriteRaw(bytes.Data(), bytes.Size());
-		}
-
-		String converted = ConvertLineEndings(
-			StringView(reinterpret_cast<const char*>(bytes.Data()), bytes.Size()),
-			ELineEndings::CRLF);
-
-		return file.WriteRaw(converted.CStr(), converted.Size());
-	});
-	Result<> flushed = read ? file.Flush() : Result<>();
-	Result<> closed = file.Close();
-
-	if (!read || !flushed || !closed)
-	{
-		(void)RemoveFile(temp.View());
-
-		if (!read)
-		{
-			return Error(String(read.error().Message()));
-		}
-
-		return !flushed ? flushed : closed;
-	}
-
-	CR_TRY(SetFileExecutable(temp.View(), source.Type.HasFlag(EFileTypeFlags::Executable)));
-
-	if (FileExists(local.View()))
-	{
-		(void)SetFileReadOnly(local.View(), false);
-	}
-
-	Result<> renamed = RenameFile(temp.View(), local.View());
-
-	if (!renamed)
-	{
-		(void)RemoveFile(temp.View());
-
-		return renamed;
-	}
-
-	return {};
-}
-
-} // namespace
 
 ClientResult<CreateStreamClientResult> CreateStream(Connection& connection, const CreateStreamOptions& options)
 {
@@ -181,13 +113,8 @@ ClientResult<StreamMergeResult> MergeStream(
 	target_opts.Stream = workspace.GetConfig().Stream;
 	CR_TRY_ASSIGN(const StreamFiles target_files, ListStreamFiles(workspace, connection, target_opts));
 
-	HashMap<String, FileRecord> source_map;
 	HashMap<String, FileRecord> target_map;
-
-	for (const FileRecord& file : source_files.Files)
-	{
-		source_map.Insert(FoldPathCase(file.StreamPath.View()), file);
-	}
+	target_map.Reserve(target_files.Files.Size());
 
 	for (const FileRecord& file : target_files.Files)
 	{
@@ -198,6 +125,15 @@ ClientResult<StreamMergeResult> MergeStream(
 	result.SourceStream = options.SourceStream;
 	result.SourceChange = source_files.Change;
 	result.bPreview = options.bPreview;
+
+	struct PlannedMerge
+	{
+		size_t EntryIndex = 0;
+		const FileRecord* pSource = nullptr;
+	};
+
+	Array<PlannedMerge> adds;
+	Array<PlannedMerge> edits;
 
 	for (const FileRecord& src : source_files.Files)
 	{
@@ -211,26 +147,16 @@ ClientResult<StreamMergeResult> MergeStream(
 
 		if (found_target == target_map.end())
 		{
-			StreamMergeEntry entry{src.StreamPath, String("add"), src.Change, ChangeId(0), Format("new from {}@{}", options.SourceStream, src.Change), false, false};
-
-			if (!options.bPreview)
-			{
-				CR_TRY(WriteStreamFileToWorkspace(workspace, connection, src));
-				const String paths[] = {src.StreamPath};
-				AddFilesOptions add_opts;
-				add_opts.Paths = Span<const String>(paths, 1);
-				add_opts.Type = src.Type;
-				add_opts.Change = options.TargetChange;
-				ClientResult<AddFilesResult> added = AddFiles(workspace, connection, add_opts);
-				entry.bOpened = added.has_value() && !added->Added.IsEmpty();
-
-				if (!added)
-				{
-					entry.Detail = added.error().Message();
-				}
-			}
-
-			result.Entries.PushBack(std::move(entry));
+			const size_t entry_index = result.Entries.Size();
+			result.Entries.PushBack(StreamMergeEntry{
+				src.StreamPath,
+				String("add"),
+				src.Change,
+				ChangeId(0),
+				Format("new from {}@{}", options.SourceStream, src.Change),
+				false,
+				false});
+			adds.PushBack(PlannedMerge{entry_index, &src});
 			continue;
 		}
 
@@ -241,37 +167,185 @@ ClientResult<StreamMergeResult> MergeStream(
 			continue;
 		}
 
-		StreamMergeEntry entry{
+		const size_t entry_index = result.Entries.Size();
+		result.Entries.PushBack(StreamMergeEntry{
 			src.StreamPath,
 			String("edit"),
 			src.Change,
 			dst.Change,
 			Format("from {}@{} (target @{})", options.SourceStream, src.Change, dst.Change),
 			src.Change != dst.Change,
-			false};
+			false});
+		edits.PushBack(PlannedMerge{entry_index, &src});
+	}
 
-		if (!options.bPreview)
+	if (options.bPreview)
+	{
+		return result;
+	}
+
+	Array<DownloadFile> downloads;
+	downloads.Reserve(adds.Size() + edits.Size());
+
+	for (const PlannedMerge& add : adds)
+	{
+		DownloadFile& dl = downloads.EmplaceBack();
+		dl.StreamPath = add.pSource->StreamPath;
+		dl.ContentId = add.pSource->ContentId;
+		dl.Size = add.pSource->Size;
+		dl.Type = add.pSource->Type;
+		dl.Type.Flags = dl.Type.Flags | EFileTypeFlags::Writable;
+	}
+
+	ChunkCache own_cache;
+	ChunkCache* cache = nullptr;
+	auto ensure_cache = [&]() -> Result<ChunkCache*> {
+		if (cache == nullptr)
 		{
-			const String paths[] = {src.StreamPath};
-			CheckoutOptions co_opts;
-			co_opts.Paths = Span<const String>(paths, 1);
-			co_opts.Change = options.TargetChange;
-			co_opts.bSyncFirst = true;
-			co_opts.Transfer = options.Transfer;
-			ClientResult<CheckoutResult> checked = CheckoutFiles(workspace, connection, co_opts);
+			CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
+			cache = &own_cache;
+		}
 
-			if (!checked || !checked->Refused.IsEmpty())
+		return cache;
+	};
+
+	if (!edits.IsEmpty())
+	{
+		Array<String> edit_paths;
+		edit_paths.Reserve(edits.Size());
+
+		for (const PlannedMerge& edit : edits)
+		{
+			edit_paths.PushBack(edit.pSource->StreamPath);
+		}
+
+		CR_TRY_ASSIGN(ChunkCache* opened_cache, ensure_cache());
+		CheckoutOptions co_opts;
+		co_opts.Paths = Span<const String>(edit_paths.Data(), edit_paths.Size());
+		co_opts.Change = options.TargetChange;
+		co_opts.bSyncFirst = true;
+		co_opts.pCache = opened_cache;
+		co_opts.Transfer = options.Transfer;
+		ClientResult<CheckoutResult> checked = CheckoutFiles(workspace, connection, co_opts);
+
+		if (!checked)
+		{
+			for (const PlannedMerge& edit : edits)
 			{
-				entry.Detail = !checked ? String(checked.error().Message()) : Format("refused ({})", checked->Refused[0].Refusal);
+				result.Entries[edit.EntryIndex].Detail = String(checked.error().Message());
+			}
+		}
+		else
+		{
+			HashMap<String, EErrorCode> refused_folded;
+
+			for (const OpenedRecord& ref : checked->Refused)
+			{
+				refused_folded.Insert(FoldPathCase(ref.StreamPath.View()), ref.Refusal);
+			}
+
+			for (const PlannedMerge& edit : edits)
+			{
+				const String folded = FoldPathCase(edit.pSource->StreamPath.View());
+
+				if (const auto refused = refused_folded.Find(folded); refused != refused_folded.end())
+				{
+					result.Entries[edit.EntryIndex].Detail = Format("refused ({})", refused->Value);
+					continue;
+				}
+
+				DownloadFile& dl = downloads.EmplaceBack();
+				dl.StreamPath = edit.pSource->StreamPath;
+				dl.ContentId = edit.pSource->ContentId;
+				dl.Size = edit.pSource->Size;
+				dl.Type = edit.pSource->Type;
+				dl.Type.Flags = dl.Type.Flags | EFileTypeFlags::Writable;
+				result.Entries[edit.EntryIndex].bOpened = true;
+			}
+		}
+	}
+
+	if (!downloads.IsEmpty())
+	{
+		CR_TRY_ASSIGN(ChunkCache* opened_cache, ensure_cache());
+		CR_TRY(DownloadFiles(
+			workspace,
+			connection,
+			opened_cache,
+			Span<const DownloadFile>(downloads.Data(), downloads.Size()),
+			[](size_t, const PlacedFile&) -> Result<> {
+				return {};
+			},
+			options.Transfer));
+	}
+
+	if (!adds.IsEmpty())
+	{
+		struct AddTypeGroup
+		{
+			FileType Type;
+			Array<size_t> EntryIndices;
+			Array<String> Paths;
+		};
+
+		Array<AddTypeGroup> groups;
+
+		for (const PlannedMerge& add : adds)
+		{
+			size_t found = groups.Size();
+
+			for (size_t g = 0; g < groups.Size(); ++g)
+			{
+				if (groups[g].Type == add.pSource->Type)
+				{
+					found = g;
+					break;
+				}
+			}
+
+			if (found == groups.Size())
+			{
+				AddTypeGroup& group = groups.EmplaceBack();
+				group.Type = add.pSource->Type;
+			}
+
+			groups[found].EntryIndices.PushBack(add.EntryIndex);
+			groups[found].Paths.PushBack(add.pSource->StreamPath);
+		}
+
+		for (const AddTypeGroup& group : groups)
+		{
+			AddFilesOptions add_opts;
+			add_opts.Paths = Span<const String>(group.Paths.Data(), group.Paths.Size());
+			add_opts.Type = group.Type;
+			add_opts.Change = options.TargetChange;
+			add_opts.pTasks = options.Transfer.pTasks;
+			ClientResult<AddFilesResult> added = AddFiles(workspace, connection, add_opts);
+
+			if (!added)
+			{
+				for (const size_t entry_index : group.EntryIndices)
+				{
+					result.Entries[entry_index].bOpened = false;
+					result.Entries[entry_index].Detail = added.error().Message();
+				}
 			}
 			else
 			{
-				CR_TRY(WriteStreamFileToWorkspace(workspace, connection, src));
-				entry.bOpened = true;
+				HashSet<String> added_folded;
+
+				for (const AddedFile& rec : added->Added)
+				{
+					added_folded.Insert(FoldPathCase(rec.StreamPath.View()));
+				}
+
+				for (const size_t entry_index : group.EntryIndices)
+				{
+					result.Entries[entry_index].bOpened =
+						added_folded.Contains(FoldPathCase(result.Entries[entry_index].StreamPath.View()).View());
+				}
 			}
 		}
-
-		result.Entries.PushBack(std::move(entry));
 	}
 
 	return result;

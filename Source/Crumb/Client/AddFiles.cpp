@@ -5,13 +5,16 @@
 
 #include <Crumb/Client/AddFiles.hpp>
 
+#include <Core/Containers/HashMap.hpp>
 #include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/IO/Path.hpp>
+#include <Core/Threads/TaskSystem.hpp>
 #include <Crumb/Client/Connection.hpp>
 #include <Crumb/Client/Workspace/DetectFileType.hpp>
 #include <Crumb/Client/Workspace/IgnoreRules.hpp>
+#include <Crumb/Client/Workspace/UnicodeNormalization.hpp>
 #include <Crumb/Client/Workspace/Workspace.hpp>
 #include <Crumb/Common/Depot/DepotPath.hpp>
 #include <Crumb/Common/Depot/PathPattern.hpp>
@@ -55,6 +58,19 @@ public:
 	AddPlanner(Workspace& workspace, const IgnoreRules& rules, const AddFilesOptions& options)
 		: mWorkspace(workspace), mRules(rules), mOptions(options)
 	{
+	}
+
+	ClientResult<> Init()
+	{
+		CR_TRY_ASSIGN(const Array<OpenedRow> opened_rows, mWorkspace.GetHaveList().GetOpened());
+		mOpened.Reserve(opened_rows.Size());
+
+		for (const OpenedRow& row : opened_rows)
+		{
+			mOpened.Insert(row.FoldedPath, row.Action);
+		}
+
+		return {};
 	}
 
 	ClientResult<> AddArgument(StringView text)
@@ -113,21 +129,46 @@ public:
 			return {};
 		}
 
-		return AddFile(stream_path->View(), local.View());
+		CR_TRY(QueueFile(stream_path->View(), local.View()));
+		FlushPendingDetects();
+
+		return {};
 	}
 
 	AddFilesResult TakeResult()
 	{
+		FlushPendingDetects();
+
 		return std::move(mResult);
 	}
 
 private:
+	struct PendingDetect
+	{
+		String StreamPath;
+		String LocalPath;
+	};
+
 	ClientResult<> AddFolder(StringView stream_folder, const PathPattern* pattern)
 	{
 		const String local_folder = stream_folder.IsEmpty() ? String(mWorkspace.GetRoot()) : JoinPath(mWorkspace.GetRoot(), stream_folder);
 		Array<ListedFile> listed;
-		const StringView skipped[] = {Workspace::kStateFolderName};
-		Result<> listing = ListFiles(local_folder.View(), Span<const StringView>(skipped, 1), listed);
+		Result<> listing = ListFilesEntering(
+			local_folder.View(),
+			[&](StringView relative_folder) {
+				if (FileNameOf(relative_folder) == Workspace::kStateFolderName)
+				{
+					return false;
+				}
+
+				const String full_relative = stream_folder.IsEmpty()
+				                                 ? String(relative_folder)
+				                                 : JoinPath(stream_folder, relative_folder);
+				const String folded = FoldPathCase(NormalizeToNfc(full_relative.View()).View());
+
+				return !mRules.IgnoresFolderFolded(folded.View());
+			},
+			listed);
 
 		if (!listing && listed.IsEmpty())
 		{
@@ -155,13 +196,15 @@ private:
 				continue;
 			}
 
-			CR_TRY(AddFile(stream_path->View(), JoinPath(mWorkspace.GetRoot(), relative.View()).View()));
+			CR_TRY(QueueFile(stream_path->View(), JoinPath(mWorkspace.GetRoot(), relative.View()).View()));
 		}
+
+		FlushPendingDetects();
 
 		return {};
 	}
 
-	ClientResult<> AddFile(StringView stream_path, StringView local_path)
+	ClientResult<> QueueFile(StringView stream_path, StringView local_path)
 	{
 		const String folded = FoldPathCase(stream_path);
 
@@ -170,11 +213,9 @@ private:
 			return {};
 		}
 
-		CR_TRY_ASSIGN(const Optional<OpenedRow> opened, mWorkspace.GetHaveList().FindOpened(stream_path));
-
-		if (opened.HasValue())
+		if (const auto opened = mOpened.Find(folded); opened != mOpened.end())
 		{
-			Skip(stream_path, Format("already opened for {}", opened->Action).View());
+			Skip(stream_path, Format("already opened for {}", opened->Value).View());
 
 			return {};
 		}
@@ -188,30 +229,72 @@ private:
 			return {};
 		}
 
-		AddedFile added;
-		added.StreamPath = stream_path;
-
 		if (mOptions.Type.HasValue())
 		{
-			added.Type = *mOptions.Type;
+			mResult.Added.PushBack(AddedFile{String(stream_path), *mOptions.Type});
+
+			return {};
+		}
+
+		mPendingDetects.PushBack(PendingDetect{String(stream_path), String(local_path)});
+
+		return {};
+	}
+
+	void FlushPendingDetects()
+	{
+		if (mPendingDetects.IsEmpty())
+		{
+			return;
+		}
+
+		struct DetectOutcome
+		{
+			Optional<EFileTypeBase> Base;
+			String ErrorMessage;
+		};
+
+		Array<DetectOutcome> outcomes;
+		outcomes.Resize(mPendingDetects.Size());
+
+		auto detect_one = [&](uint32 index) {
+			Result<EFileTypeBase> base = DetectFileTypeBase(mPendingDetects[index].LocalPath.View());
+
+			if (base)
+			{
+				outcomes[index].Base = *base;
+			}
+			else
+			{
+				outcomes[index].ErrorMessage = String(base.error().Message());
+			}
+		};
+
+		if (mOptions.pTasks != nullptr && mOptions.pTasks->IsRunning() && mPendingDetects.Size() >= 2)
+		{
+			mOptions.pTasks->ParallelForEach(static_cast<uint32>(mPendingDetects.Size()), detect_one);
 		}
 		else
 		{
-			Result<EFileTypeBase> base = DetectFileTypeBase(local_path);
-
-			if (!base)
+			for (uint32 index = 0; index < mPendingDetects.Size(); ++index)
 			{
-				Skip(stream_path, base.error().Message());
-
-				return {};
+				detect_one(index);
 			}
-
-			added.Type = FileType::Default(*base);
 		}
 
-		mResult.Added.PushBack(std::move(added));
+		for (size_t index = 0; index < mPendingDetects.Size(); ++index)
+		{
+			if (outcomes[index].Base.HasValue())
+			{
+				mResult.Added.PushBack(AddedFile{std::move(mPendingDetects[index].StreamPath), FileType::Default(*outcomes[index].Base)});
+			}
+			else
+			{
+				Skip(mPendingDetects[index].StreamPath.View(), outcomes[index].ErrorMessage.View());
+			}
+		}
 
-		return {};
+		mPendingDetects.Clear();
 	}
 
 	void Skip(StringView path, StringView reason)
@@ -222,7 +305,9 @@ private:
 	Workspace& mWorkspace;
 	const IgnoreRules& mRules;
 	const AddFilesOptions& mOptions;
+	HashMap<String, EFileAction> mOpened;
 	HashSet<String> mSeen;
+	Array<PendingDetect> mPendingDetects;
 	AddFilesResult mResult;
 };
 
@@ -237,6 +322,7 @@ ClientResult<AddFilesResult> PlanAddFiles(Workspace& workspace, const AddFilesOp
 
 	CR_TRY_ASSIGN(const IgnoreRules rules, IgnoreRules::Load(workspace.GetIgnorePath().View()));
 	AddPlanner planner(workspace, rules, options);
+	CR_TRY(planner.Init());
 
 	for (const String& path : options.Paths)
 	{

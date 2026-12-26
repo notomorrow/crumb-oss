@@ -111,6 +111,7 @@ public:
 
 	Result<Optional<HaveRow>> Find(StringView path);
 	Result<> ForEach(HaveVisitor visit, StringView folder = StringView());
+	Result<> ForEachOffBaseOrAfter(ChangeId base, HaveVisitor visit);
 
 	Result<bool> HasFiles(StringView path);
 
@@ -134,6 +135,7 @@ public:
 private:
 	Database mDatabase;
 	Statement mFindStatement;
+	Statement mFindOpenedStatement;
 };
 
 } // namespace CR

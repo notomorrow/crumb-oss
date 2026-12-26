@@ -19,12 +19,19 @@ DepotResult<> HandleScheduleResolve(ServerSession& session, const Frame& request
 	CR_TRY_ASSIGN(const SessionWorkspace* workspace, RequireWorkspace(session));
 	CR_TRY_ASSIGN(const ScheduleResolveRequest schedule, DecodeRequest<ScheduleResolveRequest>(session, request));
 
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const String folded_root = FoldPathCase(workspace->StreamRoot.View());
+
 	Array<DepotScheduleResolveEntry> entries;
 	entries.Reserve(schedule.Files.Size());
 
 	for (const ScheduleResolveEntry& entry : schedule.Files)
 	{
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), entry.StreamPath.View(), EPathAccess::Write));
+		CR_TRY(permissions.CheckWithFoldedRoot(
+			workspace->StreamRoot.View(),
+			folded_root.View(),
+			entry.StreamPath.View(),
+			EPathAccess::Write));
 		entries.PushBack(DepotScheduleResolveEntry{entry.StreamPath, entry.HaveChange});
 	}
 
@@ -48,12 +55,19 @@ DepotResult<> HandleRecordResolve(ServerSession& session, const Frame& request)
 	CR_TRY_ASSIGN(const SessionWorkspace* workspace, RequireWorkspace(session));
 	CR_TRY_ASSIGN(const RecordResolveRequest record, DecodeRequest<RecordResolveRequest>(session, request));
 
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const String folded_root = FoldPathCase(workspace->StreamRoot.View());
+
 	Array<DepotResolveEntry> entries;
 	entries.Reserve(record.Files.Size());
 
 	for (const ResolveFileEntry& entry : record.Files)
 	{
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), entry.StreamPath.View(), EPathAccess::Write));
+		CR_TRY(permissions.CheckWithFoldedRoot(
+			workspace->StreamRoot.View(),
+			folded_root.View(),
+			entry.StreamPath.View(),
+			EPathAccess::Write));
 
 		if (entry.How == EResolveType::None)
 		{

@@ -8,11 +8,27 @@
 #include <Core/Characters.hpp>
 #include <Core/Utf8.hpp>
 
+#include <array>
+
 namespace CR {
 
 namespace {
 
 constexpr StringView kRefusedCharacters = "<>:\"|?*/\\@#";
+
+constexpr std::array<bool, 128> MakeRefusedAsciiTable()
+{
+	std::array<bool, 128> table{};
+
+	for (size_t index = 0; index < kRefusedCharacters.Size(); ++index)
+	{
+		table[static_cast<uint8>(kRefusedCharacters[index])] = true;
+	}
+
+	return table;
+}
+
+constexpr std::array<bool, 128> kRefusedAscii = MakeRefusedAsciiTable();
 
 constexpr StringView kDeviceNames[] = {
 	"CON",
@@ -58,6 +74,18 @@ bool IsDeviceName(StringView segment)
 {
 	const size_t dot = segment.Find('.');
 	const StringView stem = (dot == kInvalidIndex ? segment : segment.Substring(0, dot)).Trimmed();
+
+	if (stem.Size() < 3 || stem.Size() > 7)
+	{
+		return false;
+	}
+
+	const char first = ToLowerAscii(stem[0]);
+
+	if (first != 'c' && first != 'p' && first != 'a' && first != 'n' && first != 'l')
+	{
+		return false;
+	}
 
 	for (const StringView name : kDeviceNames)
 	{
@@ -239,24 +267,55 @@ Result<> CheckSegment(StringView segment)
 		return CR_MAKE_ERROR("a segment is {} bytes, more than the {} allowed", segment.Size(), kMaxPathSegmentSize);
 	}
 
-	if (!IsValidUtf8(segment))
-	{
-		return CR_MAKE_ERROR("it isn't valid UTF-8");
-	}
-
+	const char* data = segment.Data();
+	const size_t size = segment.Size();
 	size_t index = 0;
-	uint32 code_point = 0;
 
-	while (ReadUtf8CodePoint(segment, index, code_point))
+	while (index < size)
 	{
-		if (IsControlCodePoint(code_point))
+		const uint8 byte = static_cast<uint8>(data[index]);
+
+		if (byte < 0x80)
 		{
-			return CR_MAKE_ERROR("it has the control character U+{:04X}", code_point);
+			if (byte < 0x20 || byte == 0x7F)
+			{
+				if (!IsValidUtf8(segment.Substring(index)))
+				{
+					return CR_MAKE_ERROR("it isn't valid UTF-8");
+				}
+
+				return CR_MAKE_ERROR("it has the control character U+{:04X}", static_cast<uint32>(byte));
+			}
+
+			if (kRefusedAscii[byte])
+			{
+				if (!IsValidUtf8(segment.Substring(index)))
+				{
+					return CR_MAKE_ERROR("it isn't valid UTF-8");
+				}
+
+				return CR_MAKE_ERROR("it has the character '{}', which paths can't hold", static_cast<char>(byte));
+			}
+
+			++index;
+			continue;
 		}
 
-		if (code_point < 0x80 && kRefusedCharacters.Find(static_cast<char>(code_point)) != kInvalidIndex)
+		uint32 code_point = 0;
+
+		if (!ReadUtf8CodePoint(segment, index, code_point))
 		{
-			return CR_MAKE_ERROR("it has the character '{}', which paths can't hold", static_cast<char>(code_point));
+			return CR_MAKE_ERROR("it isn't valid UTF-8");
+		}
+
+		if (IsControlCodePoint(code_point))
+		{
+			if (!IsValidUtf8(segment.Substring(index)))
+			{
+				return CR_MAKE_ERROR("it isn't valid UTF-8");
+			}
+
+			return CR_MAKE_ERROR("it has the control character U+{:04X}", code_point);
 		}
 	}
 
@@ -349,17 +408,45 @@ Result<> ValidateStreamPath(StringView path)
 
 String FoldPathCase(StringView path)
 {
+	const size_t size = path.Size();
 	String folded;
-	folded.Reserve(path.Size());
+
+	if (size == 0)
+	{
+		return folded;
+	}
+
+	const char* src = path.Data();
+	char* dst = folded.AppendUninitialized(size);
 	size_t index = 0;
 
-	while (index < path.Size())
+	while (index < size)
 	{
-		const uint8 byte = static_cast<uint8>(path[index]);
+		const uint8 byte = static_cast<uint8>(src[index]);
+
+		if (byte >= 0x80)
+		{
+			break;
+		}
+
+		dst[index] = (byte >= 'A' && byte <= 'Z') ? static_cast<char>(byte + 0x20) : static_cast<char>(byte);
+		++index;
+	}
+
+	if (index == size)
+	{
+		return folded;
+	}
+
+	folded.Truncate(index);
+
+	while (index < size)
+	{
+		const uint8 byte = static_cast<uint8>(src[index]);
 
 		if (byte < 0x80)
 		{
-			folded.PushBack(ToLowerAscii(path[index]));
+			folded.Append(ToLowerAscii(src[index]));
 			++index;
 			continue;
 		}
@@ -369,7 +456,7 @@ String FoldPathCase(StringView path)
 
 		if (!ReadUtf8CodePoint(path, index, code_point))
 		{
-			folded.PushBack(path[index]);
+			folded.Append(src[index]);
 			++index;
 			continue;
 		}
@@ -451,19 +538,27 @@ Result<DepotPath> DepotPath::FromParts(StringView stream_root, StringView stream
 		return CR_MAKE_ERROR("The stream path '{}' is refused: {}", stream_path, path_valid.error().Message());
 	}
 
-	if (stream_root.Size() + 1 + stream_path.Size() > kMaxDepotPathSize)
+	const size_t total_size = stream_root.Size() + 1 + stream_path.Size();
+
+	if (total_size > kMaxDepotPathSize)
 	{
 		return CR_MAKE_ERROR(
 			"A depot path is {} bytes, more than the {} allowed",
-			stream_root.Size() + 1 + stream_path.Size(),
+			total_size,
 			kMaxDepotPathSize);
 	}
 
-	String joined(stream_root);
-	joined.PushBack('/');
-	joined.Append(stream_path);
+	DepotPath path;
+	path.mText.Reserve(total_size);
+	path.mText.Append(stream_root);
+	path.mText.Append('/');
+	path.mText.Append(stream_path);
+	path.mFolded = FoldPathCase(path.mText.View());
+	path.mStreamStart = static_cast<uint32>(SkipSlashes(path.mText.View(), 2, 1));
+	path.mPathStart = static_cast<uint32>(stream_root.Size() + 1);
+	path.mFoldedPathStart = static_cast<uint32>(SkipSlashes(path.mFolded.View(), 2, 2));
 
-	return Parse(joined.View());
+	return path;
 }
 
 StringView DepotPath::Depot() const

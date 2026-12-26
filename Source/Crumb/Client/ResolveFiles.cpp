@@ -10,7 +10,9 @@
 #include <Core/IO/File.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/IO/Path.hpp>
+#include <Core/Memory/Memory.hpp>
 #include <Core/Process.hpp>
+#include <Core/Threads/TaskSystem.hpp>
 #include <Crumb/Client/Connection.hpp>
 #include <Crumb/Client/ExpandCommand.hpp>
 #include <Crumb/Client/RevertFiles.hpp>
@@ -29,6 +31,7 @@
 #include <Crumb/Common/Text/MergeText.hpp>
 
 #include <algorithm>
+#include <cstring>
 
 namespace CR {
 
@@ -90,7 +93,7 @@ Result<> ReplaceLocalFile(StringView temp_path, StringView local_path, const Fil
 			CR_TRY(CreateFolders(folder));
 		}
 
-		return RenameFile(temp_path, local_path);
+		return RenameFile(temp_path, local_path, false);
 	}();
 
 	if (!placed)
@@ -108,21 +111,10 @@ struct StagedResolveFile
 	FileType Type;
 };
 
-Result<String> StageResolvedFile(const Workspace& workspace, StringView stored, const FileType& type)
+Result<String> StageResolvedBytes(const Workspace& workspace, StringView rendered)
 {
 	const String temp = workspace.MakeTempPath();
-	const ELineEndings line_endings = ResolveLineEndings(workspace.GetConfig().LineEndings);
-	Result<> written;
-
-	if (type.Base == EFileTypeBase::Text && line_endings == ELineEndings::CRLF)
-	{
-		const String converted = ConvertLineEndings(stored, line_endings);
-		written = WriteFileFlushed(temp.View(), AsBytes(converted.View()));
-	}
-	else
-	{
-		written = WriteFileFlushed(temp.View(), AsBytes(stored));
-	}
+	Result<> written = WriteFileBytes(temp.View(), AsBytes(rendered));
 
 	if (!written)
 	{
@@ -161,34 +153,38 @@ ClientResult<String> WriteContentToTemp(
 		const char* text = reinterpret_cast<const char*>(bytes.Data());
 		char* out = reinterpret_cast<char*>(converted.Data());
 		size_t written = 0;
+		size_t start = 0;
 
-		for (size_t index = 0; index < bytes.Size(); ++index)
+		while (start < bytes.Size())
 		{
-			if (text[index] == '\n')
+			const void* found = std::memchr(text + start, '\n', bytes.Size() - start);
+
+			if (found == nullptr)
 			{
-				out[written++] = '\r';
+				Memory::Copy(out + written, text + start, bytes.Size() - start);
+				written += bytes.Size() - start;
+				break;
 			}
 
-			out[written++] = text[index];
+			const size_t line_feed = static_cast<size_t>(static_cast<const char*>(found) - text);
+			Memory::Copy(out + written, text + start, line_feed - start);
+			written += line_feed - start;
+			out[written++] = '\r';
+			out[written++] = '\n';
+			start = line_feed + 1;
 		}
 
 		return file.WriteRaw(out, written);
 	});
-	Result<> flushed = read ? file.Flush() : Result<>();
 	Result<> closed = file.Close();
 
-	if (!read || !flushed || !closed)
+	if (!read || !closed)
 	{
 		(void)RemoveFile(temp.View());
 
 		if (!read)
 		{
 			return std::unexpected(std::move(read.error()));
-		}
-
-		if (!flushed)
-		{
-			return RemoteError(std::move(flushed.error()));
 		}
 
 		return RemoteError(std::move(closed.error()));
@@ -232,7 +228,7 @@ ClientResult<String> RunMergeTool(
 	else
 	{
 		base_path = workspace.MakeTempPath();
-		CR_TRY(WriteFileFlushed(base_path.View(), ConstByteView()));
+		CR_TRY(WriteFileBytes(base_path.View(), ConstByteView()));
 	}
 
 	ClientResult<String> theirs_path =
@@ -519,13 +515,45 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 
 	ChunkCache own_cache;
 	ChunkCache* cache = options.pCache;
+	auto ensure_cache = [&]() -> Result<ChunkCache*> {
+		if (cache == nullptr)
+		{
+			CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
+			cache = &own_cache;
+		}
 
-	if (cache == nullptr)
+		return cache;
+	};
+
+	const ELineEndings target_line_endings = ResolveLineEndings(workspace.GetConfig().LineEndings);
+
+	struct MergeJob
 	{
-		CR_TRY(own_cache.Open(workspace.GetCacheFolder().View(), workspace.GetConfig().CacheMaxSize));
-		cache = &own_cache;
-	}
+		size_t ResultIndex = 0;
+		EResolveMethod Method = EResolveMethod::Merge;
+		String StreamPath;
+		String LocalStreamPath;
+		String LocalPath;
+		FileType Type;
+		ChangeId BaseChange{};
+		ChangeId TheirsChange{};
+		Optional<PendingChangeId> ShelfChange;
+		ChangeId HaveChange{};
+		String DepotText;
+		String BaseText;
+		String TheirsText;
+		String ShelfClearKey;
+	};
 
+	struct MergeJobOutput
+	{
+		size_t ConflictCount = 0;
+		bool bConflictsOnly = false;
+		String TempPath;
+		Optional<RemoteError> Failure;
+	};
+
+	Array<MergeJob> merge_jobs;
 	ResolveFilesResult result;
 	Array<ResolveFileEntry> entries;
 	Array<Optional<StagedResolveFile>> staged;
@@ -592,6 +620,7 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 				continue;
 			}
 
+			const size_t result_index = result.Files.Size();
 			ResolvedFile& file = result.Files.EmplaceBack();
 			file.StreamPath = row.Path;
 			file.LocalStreamPath = item.LocalStreamPath;
@@ -635,9 +664,10 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 			case EResolveMethod::TakeTheirs:
 			{
 				CR_TRY_ASSIGN(const String local, workspace.ToLocalPath(item.LocalStreamPath.View()));
+				CR_TRY_ASSIGN(ChunkCache* opened_cache, ensure_cache());
 				CR_TRY_ASSIGN(
 					const String temp,
-					WriteContentToTemp(workspace, connection, cache, theirs_id, theirs_size, !binary));
+					WriteContentToTemp(workspace, connection, opened_cache, theirs_id, theirs_size, !binary));
 				replacement = StagedResolveFile{temp, local, row.Type};
 				break;
 			}
@@ -653,53 +683,40 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 					continue;
 				}
 
+				CR_TRY_ASSIGN(ChunkCache* opened_cache, ensure_cache());
 				String base_text;
 
 				if (base.HasValue() && !IsRemovingAction(base->Action) && base->Change != ChangeId(0))
 				{
-					CR_TRY_ASSIGN(base_text, ReadContentText(connection, cache, base->ContentId, base->Size));
+					CR_TRY_ASSIGN(base_text, ReadContentText(connection, opened_cache, base->ContentId, base->Size));
 				}
 
-				CR_TRY_ASSIGN(const String theirs_text, ReadContentText(connection, cache, theirs_id, theirs_size));
-				Result<String> yours_text = ReadStoredText(local.View(), row.Type);
+				CR_TRY_ASSIGN(String theirs_text, ReadContentText(connection, opened_cache, theirs_id, theirs_size));
 
-				if (!yours_text)
+				MergeJob& job = merge_jobs.EmplaceBack();
+				job.ResultIndex = result_index;
+				job.Method = method;
+				job.StreamPath = row.Path;
+				job.LocalStreamPath = item.LocalStreamPath;
+				job.LocalPath = local;
+				job.Type = row.Type;
+				job.BaseChange = file.BaseChange;
+				job.TheirsChange = file.TheirsChange;
+
+				if (item.ShelfResolve.HasValue())
 				{
-					return RemoteError(CR_MAKE_ERROR("{} can't be read: {}", item.LocalStreamPath, yours_text.error().Message()));
+					job.ShelfChange = item.ShelfResolve->ShelfChange;
+					job.ShelfClearKey = MakeShelfResolveTextKey(item.LocalStreamPath.View());
 				}
-
-				MergeLabels labels;
-				labels.Yours = Format("{} (local, opened at {})", depot_text, file.BaseChange);
-				labels.Base = Format("{}@{}", depot_text, file.BaseChange);
-				labels.Theirs = item.ShelfResolve.HasValue()
-				                    ? Format("{}@{}", depot_text, item.ShelfResolve->ShelfChange)
-				                    : Format("{}@{}", depot_text, item.Have->Change);
-				MergeSettings settings;
-				settings.YoursLabel = labels.Yours.View();
-				settings.BaseLabel = labels.Base.View();
-				settings.TheirsLabel = labels.Theirs.View();
-				settings.LineEndings = ELineEndings::LF;
-				const MergeResult merged = MergeText(base_text.View(), yours_text->View(), theirs_text.View(), settings);
-				file.ConflictCount = merged.GetConflictCount();
-
-				if (method == EResolveMethod::Merge && merged.HasConflicts())
+				else
 				{
-					file.Outcome = EResolveOutcome::Conflicts;
-					file.Detail = item.ShelfResolve.HasValue()
-					                  ? Format("{} conflict(s) between yours and {}; left needing resolve: use -Markers to edit them in the file, or -Theirs, -Yours or -Tool", file.ConflictCount, item.ShelfResolve->ShelfChange)
-					                  : Format("{} conflict(s) between yours and {}; left needing resolve: use -Markers to edit them in the file, or -Theirs, -Yours or -Tool", file.ConflictCount, item.Have->Change);
-					continue;
+					job.HaveChange = item.Have->Change;
 				}
 
-				Result<String> temp = StageResolvedFile(workspace, merged.Text.View(), row.Type);
-
-				if (!temp)
-				{
-					return RemoteError(CR_MAKE_ERROR("{} can't be written: {}", item.LocalStreamPath, temp.error().Message()));
-				}
-
-				replacement = StagedResolveFile{std::move(*temp), local, row.Type};
-				break;
+				job.DepotText = depot_text;
+				job.BaseText = std::move(base_text);
+				job.TheirsText = std::move(theirs_text);
+				continue;
 			}
 			case EResolveMethod::RunTool:
 			{
@@ -707,13 +724,14 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 				const StringView tool_cmd = !options.MergeTool.IsEmpty()
 					? options.MergeTool
 					: workspace.GetConfig().FindMergeTool(item.LocalStreamPath.View());
+				CR_TRY_ASSIGN(ChunkCache* opened_cache, ensure_cache());
 				String out_temp;
 				CR_TRY_ASSIGN(
 					const String failure,
 					RunMergeTool(
 						workspace,
 						connection,
-						cache,
+						opened_cache,
 						tool_cmd,
 						item,
 						base,
@@ -745,6 +763,124 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 			entries.PushBack(ResolveFileEntry{row.Path, file.TheirsChange, file.How});
 			staged.PushBack(std::move(replacement));
 			shelf_resolve_clears.PushBack(item.ShelfResolve.HasValue() ? MakeShelfResolveTextKey(item.LocalStreamPath.View()) : String());
+		}
+
+		if (!merge_jobs.IsEmpty())
+		{
+			Array<MergeJobOutput> outputs;
+			outputs.Resize(merge_jobs.Size());
+
+			auto run_merge_job = [&](uint32 index) {
+				const MergeJob& job = merge_jobs[index];
+				MergeJobOutput& output = outputs[index];
+				Result<String> yours_text = ReadStoredText(job.LocalPath.View(), job.Type);
+
+				if (!yours_text)
+				{
+					output.Failure = RemoteError(CR_MAKE_ERROR("{} can't be read: {}", job.LocalStreamPath, yours_text.error().Message()));
+
+					return;
+				}
+
+				MergeLabels labels;
+				labels.Yours = Format("{} (local, opened at {})", job.DepotText, job.BaseChange);
+				labels.Base = Format("{}@{}", job.DepotText, job.BaseChange);
+				labels.Theirs = job.ShelfChange.HasValue()
+				                    ? Format("{}@{}", job.DepotText, *job.ShelfChange)
+				                    : Format("{}@{}", job.DepotText, job.HaveChange);
+				MergeSettings settings;
+				settings.YoursLabel = labels.Yours.View();
+				settings.BaseLabel = labels.Base.View();
+				settings.TheirsLabel = labels.Theirs.View();
+				settings.LineEndings = job.Type.Base == EFileTypeBase::Text ? target_line_endings : ELineEndings::LF;
+				const MergeResult merged = MergeText(job.BaseText.View(), yours_text->View(), job.TheirsText.View(), settings);
+				output.ConflictCount = merged.GetConflictCount();
+
+				if (job.Method == EResolveMethod::Merge && merged.HasConflicts())
+				{
+					output.bConflictsOnly = true;
+
+					return;
+				}
+
+				Result<String> temp = StageResolvedBytes(workspace, merged.Text.View());
+
+				if (!temp)
+				{
+					output.Failure = RemoteError(CR_MAKE_ERROR("{} can't be written: {}", job.LocalStreamPath, temp.error().Message()));
+
+					return;
+				}
+
+				output.TempPath = std::move(*temp);
+			};
+
+			if (options.pTasks != nullptr && options.pTasks->IsRunning() && merge_jobs.Size() >= 2)
+			{
+				options.pTasks->ParallelForEach(static_cast<uint32>(merge_jobs.Size()), run_merge_job);
+			}
+			else
+			{
+				for (uint32 index = 0; index < merge_jobs.Size(); ++index)
+				{
+					run_merge_job(index);
+				}
+			}
+
+			Optional<RemoteError> first_failure;
+
+			for (size_t index = 0; index < merge_jobs.Size(); ++index)
+			{
+				if (outputs[index].Failure.HasValue())
+				{
+					if (!first_failure.HasValue())
+					{
+						first_failure = std::move(*outputs[index].Failure);
+					}
+				}
+			}
+
+			if (first_failure.HasValue())
+			{
+				for (MergeJobOutput& output : outputs)
+				{
+					if (!output.TempPath.IsEmpty())
+					{
+						(void)RemoveFile(output.TempPath.View());
+					}
+				}
+
+				return std::unexpected(std::move(*first_failure));
+			}
+
+			for (size_t index = 0; index < merge_jobs.Size(); ++index)
+			{
+				const MergeJob& job = merge_jobs[index];
+				MergeJobOutput& output = outputs[index];
+				ResolvedFile& file = result.Files[job.ResultIndex];
+				file.ConflictCount = output.ConflictCount;
+
+				if (output.bConflictsOnly)
+				{
+					file.Outcome = EResolveOutcome::Conflicts;
+					file.Detail = job.ShelfChange.HasValue()
+					                  ? Format("{} conflict(s) between yours and {}; left needing resolve: use -Markers to edit them in the file, or -Theirs, -Yours or -Tool", file.ConflictCount, *job.ShelfChange)
+					                  : Format("{} conflict(s) between yours and {}; left needing resolve: use -Markers to edit them in the file, or -Theirs, -Yours or -Tool", file.ConflictCount, job.HaveChange);
+					continue;
+				}
+
+				file.How = GetResolveType(job.Method, file.ConflictCount);
+				file.Outcome = EResolveOutcome::Resolved;
+
+				if (file.How == EResolveType::Markers)
+				{
+					file.Detail = Format("{} conflict marker block(s) written into the file; fix them before submitting", file.ConflictCount);
+				}
+
+				entries.PushBack(ResolveFileEntry{job.StreamPath, job.TheirsChange, file.How});
+				staged.PushBack(StagedResolveFile{std::move(output.TempPath), job.LocalPath, job.Type});
+				shelf_resolve_clears.PushBack(job.ShelfClearKey);
+			}
 		}
 
 		return {};
@@ -830,9 +966,33 @@ ClientResult<ResolveFilesResult> ResolveFiles(Workspace& workspace, Connection& 
 		CR_TRY(have_list.Apply(finish_batch));
 	}
 
-	std::sort(result.Files.begin(), result.Files.end(), [](const ResolvedFile& left, const ResolvedFile& right) {
-		return FoldPathCase(left.StreamPath.View()) < FoldPathCase(right.StreamPath.View());
-	});
+	if (result.Files.Size() > 1)
+	{
+		Array<String> folded_files;
+		folded_files.Reserve(result.Files.Size());
+		Array<size_t> order;
+		order.Resize(result.Files.Size());
+
+		for (size_t index = 0; index < result.Files.Size(); ++index)
+		{
+			folded_files.PushBack(FoldPathCase(result.Files[index].StreamPath.View()));
+			order[index] = index;
+		}
+
+		std::sort(order.begin(), order.end(), [&](size_t left, size_t right) {
+			return folded_files[left].View() < folded_files[right].View();
+		});
+
+		Array<ResolvedFile> sorted;
+		sorted.Reserve(result.Files.Size());
+
+		for (const size_t index : order)
+		{
+			sorted.PushBack(std::move(result.Files[index]));
+		}
+
+		result.Files = std::move(sorted);
+	}
 
 	return result;
 }

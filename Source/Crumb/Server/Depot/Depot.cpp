@@ -89,6 +89,36 @@ DepotResult<> Depot::OpenPool(StringView database_path, uint32 reader_count, boo
 	{
 		DatabasePool::WriterAccess writer = mPool.AcquireWriter();
 		migrated = MigrateDatabase(writer.Get(), GetDepotSchemaSteps());
+
+		if (migrated.has_value())
+		{
+			Result<Statement> check = writer->Prepare(
+				"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' "
+				"AND name IN ('OpenedByLockFile', 'RevisionsBySourceFile')");
+
+			if (!check.has_value())
+			{
+				migrated = std::unexpected(std::move(check).error());
+			}
+			else if (Result<bool> has_row = check->Step(); !has_row.has_value())
+			{
+				migrated = std::unexpected(std::move(has_row).error());
+			}
+			else if (!*has_row || check->GetInt64(0) < 2)
+			{
+				check = Statement();
+				Result<> indexed = writer->Execute(
+					"CREATE INDEX IF NOT EXISTS OpenedByLockFile ON Opened (Workspace, LockFile) "
+					"WHERE LockFile IS NOT NULL;"
+					"CREATE INDEX IF NOT EXISTS RevisionsBySourceFile ON Revisions (SourceFile) "
+					"WHERE SourceFile IS NOT NULL;");
+
+				if (!indexed.has_value())
+				{
+					migrated = std::unexpected(std::move(indexed).error());
+				}
+			}
+		}
 	}
 
 	if (!migrated.has_value())
@@ -314,6 +344,11 @@ DepotResult<UserId> Depot::ValidateToken(StringView token)
 {
 	CR_TRY_ASSIGN(const ContentHash token_hash, HashTokenText(token));
 
+	return ValidateTokenHash(token_hash);
+}
+
+DepotResult<UserId> Depot::ValidateTokenHash(const ContentHash& token_hash)
+{
 	DatabasePool::ReaderAccess reader = mPool.AcquireReader();
 	CR_TRY_ASSIGN(
 		Statement statement,

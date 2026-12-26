@@ -237,6 +237,14 @@ Result<> ReadWireChunkCodec(MemoryByteReader& reader, EChunkCodec& out_codec, St
 
 void WriteWireStrings(ByteWriter& writer, const Array<String>& values)
 {
+	size_t total_size = sizeof(uint32);
+
+	for (const String& value : values)
+	{
+		total_size += sizeof(uint32) + value.Size();
+	}
+
+	writer.Reserve(writer.Size() + total_size);
 	writer.Write(static_cast<uint32>(values.Size()));
 
 	for (const String& value : values)
@@ -266,6 +274,7 @@ Result<> ReadWireStrings(
 
 void WriteWireHashes(ByteWriter& writer, const Array<ContentHash>& hashes)
 {
+	writer.Reserve(writer.Size() + sizeof(uint32) + hashes.Size() * ContentHash::kSize);
 	writer.Write(static_cast<uint32>(hashes.Size()));
 
 	for (const ContentHash& hash : hashes)

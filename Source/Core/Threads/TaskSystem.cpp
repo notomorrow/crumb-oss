@@ -237,20 +237,60 @@ TaskBatch* TaskSystem::EnqueueBatch(TaskBatch* batch)
 	}
 
 	batch->TaskRefs.Resize(count);
+	uint64 touched_mask = 0;
+	Array<Scheduler*> extra_touched;
+	bool any_enqueued = false;
 
 	for (size_t index = 0; index < count; ++index)
 	{
 		TaskThread* thread = batch->pPool->GetNextTaskThread();
-		SchedulerBase& scheduler = thread->GetScheduler();
+		Scheduler& scheduler = thread->GetScheduler();
 		batch->TaskRefs[index].pAssignedScheduler = &scheduler;
-		batch->TaskRefs[index].Id = scheduler.EnqueueTaskExecutor(
+		const TaskID id = scheduler.EnqueueTaskExecutorDeferred(
 			&batch->Executors[index],
 			&batch->Notifier,
 			&batch->mOnSignalled,
 			false);
+		batch->TaskRefs[index].Id = id;
+
+		if (id.IsValid())
+		{
+			any_enqueued = true;
+			const uint32 thread_index = thread->GetThreadIndex();
+
+			if (thread_index < 64)
+			{
+				touched_mask |= uint64(1) << thread_index;
+			}
+			else if (!extra_touched.Contains(&scheduler))
+			{
+				extra_touched.PushBack(&scheduler);
+			}
+		}
 	}
 
 	batch->mbDispatched.store(true, std::memory_order_release);
+
+	if (any_enqueued)
+	{
+		const uint32 pool_threads = batch->pPool->NumThreads();
+		const uint32 mask_limit = std::min(pool_threads, 64u);
+
+		for (uint32 thread_index = 0; thread_index < mask_limit; ++thread_index)
+		{
+			if ((touched_mask & (uint64(1) << thread_index)) != 0)
+			{
+				batch->pPool->GetThread(thread_index).GetScheduler().WakeAfterEnqueue();
+			}
+		}
+
+		for (Scheduler* scheduler : extra_touched)
+		{
+			scheduler->WakeAfterEnqueue();
+		}
+
+		batch->pPool->WakePoolWaiters();
+	}
 
 	return batch;
 }

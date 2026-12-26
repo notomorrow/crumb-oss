@@ -9,6 +9,7 @@
 #include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Core/Function.hpp>
+#include <Core/IO/File.hpp>
 #include <Core/IO/FileSystem.hpp>
 #include <Core/Macros.hpp>
 #include <Core/Memory/ByteBuffer.hpp>
@@ -104,6 +105,7 @@ private:
 
 ClientResult<uint32> RunOnConnections(
 	Connection& connection,
+	Array<Connection>& extra_pool,
 	uint32 count,
 	FunctionRef<ClientResult<>(Connection& worker_connection, uint32 worker)> body,
 	FunctionRef<ClientResult<>()> poll)
@@ -128,16 +130,15 @@ ClientResult<uint32> RunOnConnections(
 		return 1u;
 	}
 
-	Array<Connection> extra;
-	extra.Reserve(count - 1);
+	extra_pool.Reserve(count - 1);
 
-	for (uint32 index = 1; index < count; ++index)
+	while (extra_pool.Size() + 1 < count)
 	{
 		ClientResult<Connection> opened = connection.OpenAnother();
 
 		if (!opened)
 		{
-			if (extra.IsEmpty())
+			if (extra_pool.IsEmpty())
 			{
 				return std::unexpected(std::move(opened.error()));
 			}
@@ -145,10 +146,10 @@ ClientResult<uint32> RunOnConnections(
 			break;
 		}
 
-		extra.PushBack(std::move(*opened));
+		extra_pool.PushBack(std::move(*opened));
 	}
 
-	const uint32 used = static_cast<uint32>(extra.Size()) + 1;
+	const uint32 used = std::min<uint32>(count, static_cast<uint32>(extra_pool.Size()) + 1);
 	TransferFailure worker_failure;
 	TransferFailure poll_failure;
 	std::atomic<uint32> finished = 0;
@@ -157,7 +158,7 @@ ClientResult<uint32> RunOnConnections(
 
 	for (uint32 worker = 0; worker < used; ++worker)
 	{
-		Connection* worker_connection = worker == 0 ? &connection : &extra[worker - 1];
+		Connection* worker_connection = worker == 0 ? &connection : &extra_pool[worker - 1];
 
 		threads.PushBack(MakeUnique<TransferWorkerThread>([&body, &worker_failure, &finished, worker_connection, worker]() {
 			ClientResult<> ran = body(*worker_connection, worker);
@@ -204,106 +205,176 @@ ClientResult<uint32> RunOnConnections(
 
 	if (poll_failure.HasFailed())
 	{
+		extra_pool.Clear();
+
 		return std::unexpected(poll_failure.Take());
 	}
 
 	if (worker_failure.HasFailed())
 	{
+		extra_pool.Clear();
+
 		return std::unexpected(worker_failure.Take());
 	}
 
 	return used;
 }
 
-Result<> WriteFileAt(StringView path, uint64 offset, ConstByteView bytes)
+class OpenOutputFile
 {
+public:
+	OpenOutputFile() = default;
+	OpenOutputFile(const OpenOutputFile&) = delete;
+	OpenOutputFile& operator=(const OpenOutputFile&) = delete;
+
+	~OpenOutputFile()
+	{
+		CloseIgnoreError();
+	}
+
+	Result<> WriteAt(StringView path, uint64 offset, ConstByteView bytes)
+	{
+		UniqueLock lock(mLock);
 #if CR_PLATFORM_WINDOWS
-	CR_TRY_ASSIGN(const Array<wchar_t> wide, ToWidePath(path));
-	HANDLE handle = CreateFileW(
-		wide.Data(),
-		GENERIC_WRITE,
-		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-		nullptr,
-		OPEN_ALWAYS,
-		FILE_ATTRIBUTE_NORMAL,
-		nullptr);
-
-	if (handle == INVALID_HANDLE_VALUE)
-	{
-		return CR_MAKE_ERROR("Can't open {} to write a chunk into it", path);
-	}
-
-	size_t written = 0;
-
-	while (written < bytes.Size())
-	{
-		OVERLAPPED overlapped{};
-		const uint64 position = offset + written;
-		overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
-		overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
-		const DWORD request = static_cast<DWORD>(std::min<size_t>(bytes.Size() - written, 1u << 30));
-		DWORD done = 0;
-
-		if (!WriteFile(handle, bytes.Data() + written, request, &done, &overlapped) || done == 0)
+		if (mHandle == INVALID_HANDLE_VALUE)
 		{
-			CloseHandle(handle);
+			CR_TRY_ASSIGN(const Array<wchar_t> wide, ToWidePath(path));
+			mHandle = CreateFileW(
+				wide.Data(),
+				GENERIC_WRITE,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_ALWAYS,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
 
-			return CR_MAKE_ERROR("Can't write a chunk into {}", path);
+			if (mHandle == INVALID_HANDLE_VALUE)
+			{
+				return CR_MAKE_ERROR("Can't open {} to write a chunk into it", path);
+			}
 		}
 
-		written += done;
-	}
+		size_t written = 0;
 
-	CloseHandle(handle);
+		while (written < bytes.Size())
+		{
+			OVERLAPPED overlapped{};
+			const uint64 position = offset + written;
+			overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
+			overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
+			const DWORD request = static_cast<DWORD>(std::min<size_t>(bytes.Size() - written, 1u << 30));
+			DWORD done = 0;
 
-	return {};
+			if (!WriteFile(mHandle, bytes.Data() + written, request, &done, &overlapped) || done == 0)
+			{
+				return CR_MAKE_ERROR("Can't write a chunk into {}", path);
+			}
+
+			written += done;
+		}
+
+		return {};
 #else
-	const String text(path);
-	int descriptor = -1;
-
-	do
-	{
-		descriptor = ::open(text.CStr(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
-	} while (descriptor < 0 && errno == EINTR);
-
-	if (descriptor < 0)
-	{
-		return CR_MAKE_ERROR("Can't open {} to write a chunk into it", path);
-	}
-
-	size_t written = 0;
-
-	while (written < bytes.Size())
-	{
-		const ssize_t done = ::pwrite(
-			descriptor,
-			bytes.Data() + written,
-			bytes.Size() - written,
-			static_cast<off_t>(offset + written));
-
-		if (done < 0 && errno == EINTR)
+		if (mFd < 0)
 		{
-			continue;
+			const String text(path);
+
+			do
+			{
+				mFd = ::open(text.CStr(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+			} while (mFd < 0 && errno == EINTR);
+
+			if (mFd < 0)
+			{
+				return CR_MAKE_ERROR("Can't open {} to write a chunk into it", path);
+			}
 		}
 
-		if (done <= 0)
-		{
-			::close(descriptor);
+		size_t written = 0;
 
-			return CR_MAKE_ERROR("Can't write a chunk into {}", path);
+		while (written < bytes.Size())
+		{
+			const ssize_t done = ::pwrite(
+				mFd,
+				bytes.Data() + written,
+				bytes.Size() - written,
+				static_cast<off_t>(offset + written));
+
+			if (done < 0 && errno == EINTR)
+			{
+				continue;
+			}
+
+			if (done <= 0)
+			{
+				return CR_MAKE_ERROR("Can't write a chunk into {}", path);
+			}
+
+			written += static_cast<size_t>(done);
 		}
 
-		written += static_cast<size_t>(done);
-	}
-
-	if (::close(descriptor) != 0)
-	{
-		return CR_MAKE_ERROR("Can't finish writing {}", path);
-	}
-
-	return {};
+		return {};
 #endif
-}
+	}
+
+	Result<> Close(StringView path)
+	{
+		UniqueLock lock(mLock);
+#if CR_PLATFORM_WINDOWS
+		if (mHandle != INVALID_HANDLE_VALUE)
+		{
+			const BOOL closed = CloseHandle(mHandle);
+			mHandle = INVALID_HANDLE_VALUE;
+
+			if (!closed)
+			{
+				return CR_MAKE_ERROR("Can't finish writing {}", path);
+			}
+		}
+
+		return {};
+#else
+		if (mFd >= 0)
+		{
+			const int fd = mFd;
+			mFd = -1;
+
+			if (::close(fd) != 0)
+			{
+				return CR_MAKE_ERROR("Can't finish writing {}", path);
+			}
+		}
+
+		return {};
+#endif
+	}
+
+	void CloseIgnoreError()
+	{
+		UniqueLock lock(mLock);
+#if CR_PLATFORM_WINDOWS
+		if (mHandle != INVALID_HANDLE_VALUE)
+		{
+			CloseHandle(mHandle);
+			mHandle = INVALID_HANDLE_VALUE;
+		}
+#else
+		if (mFd >= 0)
+		{
+			(void)::close(mFd);
+			mFd = -1;
+		}
+#endif
+	}
+
+private:
+	SpinLock mLock;
+#if CR_PLATFORM_WINDOWS
+	HANDLE mHandle = INVALID_HANDLE_VALUE;
+#else
+	int mFd = -1;
+#endif
+};
 
 Result<Array<WireChunk>> EncodeChunks(Array<ContentHash>& hashes, Array<ByteBuffer>& raw, TaskSystem* tasks)
 {
@@ -422,8 +493,11 @@ public:
 
 	ClientResult<> SendUnit(Span<const UploadChunkRef> unit)
 	{
-		uint32 open_source = ~uint32(0);
+		uint32 open_text_source = ~uint32(0);
 		StoredRangeReader text_reader;
+		uint32 open_binary_source = ~uint32(0);
+		File binary_file;
+		uint64 binary_position = 0;
 
 		for (const UploadChunkRef& ref : unit)
 		{
@@ -433,21 +507,48 @@ public:
 
 			if (source.Type.Base == EFileTypeBase::Text)
 			{
-				if (open_source != ref.Source)
+				if (open_text_source != ref.Source)
 				{
 					CR_TRY(text_reader.Open(source.LocalPath.View(), source.Type));
-					open_source = ref.Source;
+					open_text_source = ref.Source;
 				}
 
 				CR_TRY(text_reader.ReadRange(chunk.Offset, chunk.Size, bytes));
 			}
 			else
 			{
-				CR_TRY_ASSIGN(bytes, ReadFileBytes(source.LocalPath.View(), chunk.Offset, chunk.Size));
-
-				if (bytes.Size() != chunk.Size)
+				if (open_binary_source != ref.Source)
 				{
-					return RemoteError(CR_MAKE_ERROR("{} is shorter than when it was chunked", source.LocalPath));
+					if (binary_file.IsFileOpen())
+					{
+						(void)binary_file.Close();
+					}
+
+					CR_TRY(binary_file.Open(source.LocalPath.View(), File::EModType::Read, File::EDataType::Binary));
+					open_binary_source = ref.Source;
+					binary_position = 0;
+				}
+
+				if (binary_position != chunk.Offset)
+				{
+					CR_TRY(binary_file.SeekTo(chunk.Offset));
+					binary_position = chunk.Offset;
+				}
+
+				bytes.SetSize(chunk.Size, false);
+				size_t filled = 0;
+
+				while (filled < chunk.Size)
+				{
+					CR_TRY_ASSIGN(const uint64 count, binary_file.ReadRaw(bytes.Data() + filled, chunk.Size - filled));
+
+					if (count == 0)
+					{
+						return RemoteError(CR_MAKE_ERROR("{} is shorter than when it was chunked", source.LocalPath));
+					}
+
+					filled += static_cast<size_t>(count);
+					binary_position += count;
 				}
 			}
 
@@ -631,8 +732,10 @@ struct RoundFile
 {
 	size_t Index = 0;
 	String TempPath;
+	OpenOutputFile Output;
 	std::atomic<uint32> Remaining = 0;
 	std::atomic<bool> bPlaced = false;
+	bool bSingleChunk = false;
 };
 
 struct PlacedEntry
@@ -644,8 +747,8 @@ struct PlacedEntry
 class DownloadRound
 {
 public:
-	DownloadRound(Workspace& workspace, ChunkCache* cache, Span<const DownloadFile> files)
-		: mWorkspace(workspace), mpCache(cache), mFiles(files)
+	DownloadRound(Workspace& workspace, ChunkCache* cache, Span<const DownloadFile> files, VerifiedFolderCache& folder_cache)
+		: mWorkspace(workspace), mpCache(cache), mFiles(files), mFolderCache(folder_cache)
 	{
 	}
 
@@ -659,9 +762,23 @@ public:
 		{
 			RoundFile& file = *RoundFiles[target.File];
 
+			if (file.bSingleChunk)
+			{
+				const DownloadFile& wanted = mFiles[file.Index];
+				CR_TRY_ASSIGN(
+					const PlacedFile placed,
+					PlaceFileBytes(mWorkspace, bytes, wanted.StreamPath.View(), wanted.Type, {}, &mFolderCache));
+				file.bPlaced.store(true, std::memory_order_release);
+				file.Remaining.fetch_sub(1, std::memory_order_acq_rel);
+
+				UniqueLock lock(mPlacedLock);
+				mPlaced.PushBack(PlacedEntry{file.Index, placed});
+				continue;
+			}
+
 			if (!bytes.IsEmpty())
 			{
-				CR_TRY(WriteFileAt(file.TempPath.View(), target.Offset, bytes));
+				CR_TRY(file.Output.WriteAt(file.TempPath.View(), target.Offset, bytes));
 			}
 
 			if (file.Remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -677,9 +794,37 @@ public:
 	{
 		const DownloadFile& wanted = mFiles[file.Index];
 
+		if (wanted.Size == 0)
+		{
+			const ContentHash empty_hash = HashContent(ConstByteView());
+
+			if (empty_hash != wanted.ContentId)
+			{
+				return RemoteError(CR_MAKE_ERROR(
+					"{} was assembled as {} ({} bytes) where its content id is {} ({} bytes)",
+					wanted.StreamPath,
+					empty_hash,
+					uint64(0),
+					wanted.ContentId,
+					wanted.Size));
+			}
+
+			CR_TRY_ASSIGN(
+				const PlacedFile placed,
+				PlaceFileBytes(mWorkspace, ConstByteView(), wanted.StreamPath.View(), wanted.Type, {}, &mFolderCache));
+			file.bPlaced.store(true, std::memory_order_release);
+
+			UniqueLock lock(mPlacedLock);
+			mPlaced.PushBack(PlacedEntry{file.Index, placed});
+
+			return {};
+		}
+
+		CR_TRY(file.Output.Close(file.TempPath.View()));
+
 		if (!FileExists(file.TempPath.View()))
 		{
-			CR_TRY(WriteFileAt(file.TempPath.View(), 0, ConstByteView()));
+			CR_TRY(WriteFileBytes(file.TempPath.View(), ConstByteView()));
 		}
 
 		CR_TRY_ASSIGN(const StoredFormHash hashed, HashStoredForm(file.TempPath.View(), FileType::Default(EFileTypeBase::Binary)));
@@ -695,7 +840,9 @@ public:
 				wanted.Size));
 		}
 
-		CR_TRY_ASSIGN(const PlacedFile placed, PlaceFile(mWorkspace, file.TempPath.View(), wanted.StreamPath.View(), wanted.Type));
+		CR_TRY_ASSIGN(
+			const PlacedFile placed,
+			PlaceFile(mWorkspace, file.TempPath.View(), wanted.StreamPath.View(), wanted.Type, {}, &mFolderCache));
 		file.bPlaced.store(true, std::memory_order_release);
 
 		UniqueLock lock(mPlacedLock);
@@ -727,7 +874,9 @@ public:
 	{
 		for (UniquePtr<RoundFile>& file : RoundFiles)
 		{
-			if (!file->bPlaced.load(std::memory_order_acquire))
+			file->Output.CloseIgnoreError();
+
+			if (!file->bPlaced.load(std::memory_order_acquire) && !file->TempPath.IsEmpty())
 			{
 				(void)RemoveFile(file->TempPath.View());
 			}
@@ -743,6 +892,7 @@ private:
 	Workspace& mWorkspace;
 	ChunkCache* mpCache = nullptr;
 	Span<const DownloadFile> mFiles;
+	VerifiedFolderCache& mFolderCache;
 	SpinLock mPlacedLock;
 	Array<PlacedEntry> mPlaced;
 };
@@ -852,6 +1002,8 @@ ClientResult<Array<ChunkedContent>> GetChunkLists(Connection& connection, Span<c
 ClientResult<> DownloadRoundFiles(
 	Workspace& workspace,
 	Connection& connection,
+	Array<Connection>& extra_pool,
+	VerifiedFolderCache& folder_cache,
 	ChunkCache* cache,
 	Span<const DownloadFile> files,
 	size_t begin,
@@ -860,7 +1012,7 @@ ClientResult<> DownloadRoundFiles(
 	const TransferOptions& options,
 	DownloadStats& stats)
 {
-	DownloadRound round(workspace, cache, files);
+	DownloadRound round(workspace, cache, files, folder_cache);
 	HashMap<ContentHash, uint32> list_index;
 	Array<ContentHash> contents;
 
@@ -879,7 +1031,6 @@ ClientResult<> DownloadRoundFiles(
 		const DownloadFile& file = files[index];
 		UniquePtr<RoundFile> round_file = MakeUnique<RoundFile>();
 		round_file->Index = index;
-		round_file->TempPath = workspace.MakeTempPath();
 		const uint32 file_slot = static_cast<uint32>(round.RoundFiles.Size());
 
 		if (file.Size != 0)
@@ -892,6 +1043,15 @@ ClientResult<> DownloadRoundFiles(
 			}
 
 			round_file->Remaining.store(static_cast<uint32>(list.Chunks.Size()), std::memory_order_relaxed);
+			round_file->bSingleChunk = list.Chunks.Size() == 1 &&
+			                           list.Chunks[0].Offset == 0 &&
+			                           list.Chunks[0].Size == file.Size &&
+			                           list.Chunks[0].Hash == file.ContentId;
+
+			if (!round_file->bSingleChunk)
+			{
+				round_file->TempPath = workspace.MakeTempPath();
+			}
 
 			for (const ContentChunk& chunk : list.Chunks)
 			{
@@ -922,23 +1082,97 @@ ClientResult<> DownloadRoundFiles(
 
 		Array<uint32> fetch;
 
-		for (uint32 chunk_index = 0; chunk_index < round.Chunks.Size(); ++chunk_index)
+		if (cache != nullptr)
 		{
-			const RoundChunk& chunk = round.Chunks[chunk_index];
+			Array<uint32> cached_indices;
 
-			if (cache != nullptr && cache->Contains(chunk.Hash))
+			for (uint32 chunk_index = 0; chunk_index < round.Chunks.Size(); ++chunk_index)
 			{
-				CR_TRY_ASSIGN(const Optional<ByteBuffer> cached, cache->Get(chunk.Hash));
-
-				if (cached.HasValue() && cached->Size() == chunk.Size)
+				if (cache->Contains(round.Chunks[chunk_index].Hash))
 				{
-					++stats.ChunksFromCache;
-					CR_TRY(round.Deliver(chunk, cached->ToByteView()));
-					continue;
+					cached_indices.PushBack(chunk_index);
+				}
+				else
+				{
+					fetch.PushBack(chunk_index);
 				}
 			}
 
-			fetch.PushBack(chunk_index);
+			if (!cached_indices.IsEmpty())
+			{
+				Array<uint8> missed(cached_indices.Size(), 0);
+				std::atomic<uint64> cache_hits = 0;
+				TransferFailure cache_failure;
+
+				auto deliver_cached = [&](uint32 pos) {
+					if (cache_failure.HasFailed())
+					{
+						return;
+					}
+
+					const uint32 chunk_index = cached_indices[pos];
+					const RoundChunk& chunk = round.Chunks[chunk_index];
+					Result<Optional<ByteBuffer>> cached = cache->Get(chunk.Hash);
+
+					if (!cached)
+					{
+						cache_failure.Set(RemoteError(std::move(cached.error())));
+
+						return;
+					}
+
+					if (cached->HasValue() && (*cached)->Size() == chunk.Size)
+					{
+						cache_hits.fetch_add(1, std::memory_order_relaxed);
+						ClientResult<> delivered = round.Deliver(chunk, (*cached)->ToByteView());
+
+						if (!delivered)
+						{
+							cache_failure.Set(std::move(delivered.error()));
+						}
+
+						return;
+					}
+
+					missed[pos] = 1;
+				};
+
+				if (options.pTasks != nullptr && options.pTasks->IsRunning() && cached_indices.Size() >= 4)
+				{
+					options.pTasks->ParallelForEach(static_cast<uint32>(cached_indices.Size()), deliver_cached);
+				}
+				else
+				{
+					for (uint32 pos = 0; pos < cached_indices.Size(); ++pos)
+					{
+						deliver_cached(pos);
+					}
+				}
+
+				stats.ChunksFromCache += cache_hits.load(std::memory_order_relaxed);
+
+				if (cache_failure.HasFailed())
+				{
+					return std::unexpected(cache_failure.Take());
+				}
+
+				for (size_t pos = 0; pos < cached_indices.Size(); ++pos)
+				{
+					if (missed[pos] != 0)
+					{
+						fetch.PushBack(cached_indices[pos]);
+					}
+				}
+			}
+		}
+		else
+		{
+			fetch.Reserve(round.Chunks.Size());
+
+			for (uint32 chunk_index = 0; chunk_index < round.Chunks.Size(); ++chunk_index)
+			{
+				fetch.PushBack(chunk_index);
+			}
 		}
 
 		CR_TRY(round.DrainPlaced(on_placed, stats));
@@ -1013,7 +1247,7 @@ ClientResult<> DownloadRoundFiles(
 
 			return drained;
 		};
-		CR_TRY_ASSIGN(const uint32 used, RunOnConnections(connection, connections, body, poll));
+		CR_TRY_ASSIGN(const uint32 used, RunOnConnections(connection, extra_pool, connections, body, poll));
 		stats.Connections = std::max(stats.Connections, used);
 
 		for (const DownloadStats& part : worker_stats)
@@ -1083,7 +1317,8 @@ ClientResult<UploadStats> UploadChunks(
 	auto poll = []() -> ClientResult<> {
 		return {};
 	};
-	CR_TRY_ASSIGN(stats.Connections, RunOnConnections(connection, connections, body, poll));
+	Array<Connection> extra_pool;
+	CR_TRY_ASSIGN(stats.Connections, RunOnConnections(connection, extra_pool, connections, body, poll));
 
 	for (const UploadStats& part : worker_stats)
 	{
@@ -1153,6 +1388,8 @@ ClientResult<DownloadStats> DownloadFiles(
 	const TransferOptions& options)
 {
 	DownloadStats stats;
+	Array<Connection> extra_pool;
+	VerifiedFolderCache folder_cache;
 	size_t begin = 0;
 
 	while (begin < files.Size())
@@ -1166,7 +1403,18 @@ ClientResult<DownloadStats> DownloadFiles(
 			++end;
 		}
 
-		CR_TRY(DownloadRoundFiles(workspace, connection, cache, files, begin, end, on_placed, options, stats));
+		CR_TRY(DownloadRoundFiles(
+			workspace,
+			connection,
+			extra_pool,
+			folder_cache,
+			cache,
+			files,
+			begin,
+			end,
+			on_placed,
+			options,
+			stats));
 		begin = end;
 	}
 

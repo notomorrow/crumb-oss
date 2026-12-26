@@ -30,6 +30,7 @@ public:
 
 private:
 	Result<> EmitChunk(ConstByteView bytes, ChunkCallback on_chunk);
+	Result<> EmitChunkWithHash(ConstByteView bytes, const ContentHash& hash, ChunkCallback on_chunk);
 
 	ChunkCutter mCutter;
 	ContentHasher mContentHasher;

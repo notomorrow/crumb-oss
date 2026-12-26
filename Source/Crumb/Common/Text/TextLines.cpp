@@ -11,57 +11,34 @@
 
 namespace CR {
 
-namespace {
-
-size_t CountLines(StringView text)
-{
-	size_t count = 0;
-	const char* cursor = text.Data();
-	const char* end = text.Data() + text.Size();
-
-	while (cursor < end)
-	{
-		const void* found = std::memchr(cursor, '\n', static_cast<size_t>(end - cursor));
-
-		if (found == nullptr)
-		{
-			return count + 1;
-		}
-
-		++count;
-		cursor = static_cast<const char*>(found) + 1;
-	}
-
-	return count;
-}
-
-} // namespace
-
 TextLines::TextLines(StringView text, LineInterner& interner, bool ignore_carriage_returns)
 	: mText(text), mbIgnoreCarriageReturns(ignore_carriage_returns)
 {
-	const size_t count = CountLines(text);
-	mStarts.Reserve(count + 1);
-	mIds.Reserve(count);
+	const size_t estimated = text.IsEmpty() ? 0 : (text.Size() / 32) + 16;
+	mStarts.Reserve(estimated + 1);
+	mIds.Reserve(estimated);
 
 	size_t start = 0;
 
 	while (start < text.Size())
 	{
 		const void* found = std::memchr(text.Data() + start, '\n', text.Size() - start);
-		const size_t end = found == nullptr ? text.Size() : static_cast<size_t>(static_cast<const char*>(found) - text.Data()) + 1;
+		const bool has_newline = found != nullptr;
+		const size_t line_end =
+			has_newline ? static_cast<size_t>(static_cast<const char*>(found) - text.Data()) : text.Size();
+		size_t content_end = line_end;
+
+		if (has_newline && mbIgnoreCarriageReturns && content_end > start && text[content_end - 1] == '\r')
+		{
+			--content_end;
+		}
 
 		mStarts.PushBack(start);
-		mIds.PushBack(0);
-		start = end;
+		mIds.PushBack(interner.Intern(text.Substring(start, content_end - start), has_newline));
+		start = has_newline ? line_end + 1 : text.Size();
 	}
 
 	mStarts.PushBack(text.Size());
-
-	for (size_t index = 0; index < mIds.Size(); ++index)
-	{
-		mIds[index] = interner.Intern(GetContent(index), HasNewline(index));
-	}
 }
 
 StringView TextLines::GetLine(size_t index) const

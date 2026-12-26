@@ -43,6 +43,28 @@ uint64 HashLine(StringView content, bool has_newline)
 
 } // namespace
 
+void LineInterner::Reserve(size_t expected_lines)
+{
+	if (expected_lines == 0)
+	{
+		return;
+	}
+
+	mEntries.Reserve(expected_lines);
+	const size_t wanted_slots = expected_lines <= (~size_t(0) / 2) ? expected_lines * 2 : expected_lines;
+	size_t slot_count = kInitialSlotCount;
+
+	while (slot_count < wanted_slots && slot_count <= (~size_t(0) / 2))
+	{
+		slot_count *= 2;
+	}
+
+	if (slot_count > mSlots.Size())
+	{
+		GrowTo(slot_count);
+	}
+}
+
 uint32 LineInterner::Intern(StringView content, bool has_newline)
 {
 	if ((mEntries.Size() + 1) * 2 > mSlots.Size())
@@ -76,7 +98,11 @@ uint32 LineInterner::Intern(StringView content, bool has_newline)
 
 void LineInterner::Grow()
 {
-	const size_t slot_count = mSlots.IsEmpty() ? kInitialSlotCount : mSlots.Size() * 2;
+	GrowTo(mSlots.IsEmpty() ? kInitialSlotCount : mSlots.Size() * 2);
+}
+
+void LineInterner::GrowTo(size_t slot_count)
+{
 	mSlots.Clear();
 	mSlots.Resize(slot_count, kEmptySlot);
 

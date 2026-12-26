@@ -10,6 +10,7 @@
 #include <Crumb/Server/Depot/Depot.hpp>
 #include <Crumb/Server/Session/ServerPermissions.hpp>
 #include <Crumb/Server/Session/StoredContentCheck.hpp>
+#include <Crumb/Server/Store/ChunkStore.hpp>
 
 namespace CR {
 
@@ -19,6 +20,14 @@ DepotResult<> VerifyPlanContents(ServerSession& session, WorkspaceId workspace, 
 {
 	Depot& depot = session.GetDepot();
 	Optional<DepotError> missing;
+
+	struct VerifiedEntry
+	{
+		ChunkedContent Content;
+		bool bMatches = false;
+	};
+
+	Array<VerifiedEntry> verified;
 
 	DepotResult<> walked = depot.ForEachUnverifiedContent(
 		workspace,
@@ -42,12 +51,9 @@ DepotResult<> VerifyPlanContents(ServerSession& session, WorkspaceId workspace, 
 				return {};
 			}
 
-			DepotResult<> recorded = depot.SetVerifiedContent(content, check == EStoredContentCheck::Matches);
-
-			if (!recorded.has_value())
-			{
-				return Error(std::move(recorded.error()));
-			}
+			VerifiedEntry& entry = verified.EmplaceBack();
+			entry.Content = content;
+			entry.bMatches = check == EStoredContentCheck::Matches;
 
 			return {};
 		});
@@ -55,6 +61,19 @@ DepotResult<> VerifyPlanContents(ServerSession& session, WorkspaceId workspace, 
 	if (!walked.has_value() && walked.error().Code() != EErrorCode::NotFound)
 	{
 		return walked;
+	}
+
+	if (!verified.IsEmpty())
+	{
+		Array<DepotVerifiedContent> updates;
+		updates.Reserve(verified.Size());
+
+		for (const VerifiedEntry& entry : verified)
+		{
+			updates.PushBack(DepotVerifiedContent{&entry.Content, entry.bMatches});
+		}
+
+		CR_TRY(depot.SetVerifiedContents(Span<const DepotVerifiedContent>(updates.Data(), updates.Size())));
 	}
 
 	if (missing.HasValue())
@@ -79,17 +98,19 @@ DepotResult<> HandleBeginSubmit(ServerSession& session, const Frame& request)
 		return DepotError(EErrorCode::InvalidArgument, String(received.error().Message()));
 	}
 
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+
 	SubmitPlan& plan = *received;
 	Array<DepotSubmitFile> files;
 	files.Reserve(plan.Files.Size());
 
 	for (SubmitFile& submitted : plan.Files)
 	{
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), submitted.Record.StreamPath.View(), EPathAccess::Write));
+		CR_TRY(permissions.Check(workspace->StreamRoot.View(), submitted.Record.StreamPath.View(), EPathAccess::Write));
 
 		if (!submitted.Record.MoveSource.IsEmpty())
 		{
-			CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), submitted.Record.MoveSource.View(), EPathAccess::Write));
+			CR_TRY(permissions.Check(workspace->StreamRoot.View(), submitted.Record.MoveSource.View(), EPathAccess::Write));
 		}
 
 		DepotSubmitFile& file = files.EmplaceBack();
@@ -122,6 +143,7 @@ DepotResult<> HandleCommitSubmit(ServerSession& session, const Frame& request)
 	CR_TRY_ASSIGN(const SessionWorkspace* workspace, RequireWorkspace(session));
 	CR_TRY_ASSIGN(const CommitSubmitRequest commit, DecodeRequest<CommitSubmitRequest>(session, request));
 	CR_TRY(VerifyPlanContents(session, workspace->Id, commit.SubmitKey));
+	CR_TRY(session.GetStore().Sync());
 	CR_TRY_ASSIGN(
 		const DepotCommitResult committed,
 		session.GetDepot().CommitSubmit(workspace->Id, session.GetUser(), commit.SubmitKey, commit.Change));

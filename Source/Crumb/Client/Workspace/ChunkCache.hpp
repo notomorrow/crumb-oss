@@ -17,16 +17,21 @@
 #include <Core/Utilities/Optional.hpp>
 #include <Crumb/Common/Content/ContentHash.hpp>
 
+#include <atomic>
+
 namespace CR {
 
 class ChunkCache
 {
 public:
 	ChunkCache() = default;
+	~ChunkCache();
 	ChunkCache(const ChunkCache&) = delete;
 	ChunkCache& operator=(const ChunkCache&) = delete;
 
 	Result<> Open(StringView folder, uint64 max_size);
+
+	void Close();
 
 	Result<Optional<ByteBuffer>> Get(const ContentHash& hash);
 
@@ -65,6 +70,7 @@ private:
 	void RemoveLocked(const ContentHash& hash);
 	void CollectEvictionsLocked(Array<ContentHash>& out_evicted);
 	void DeleteFiles(Span<const ContentHash> hashes) const;
+	void SaveIndex();
 
 	String mFolder;
 	uint64 mMaxSize = 0;
@@ -77,6 +83,8 @@ private:
 	uint32 mHead = kNoNode;
 	uint32 mTail = kNoNode;
 	uint64 mTotalSize = 0;
+	bool mbDirty = false;
+	std::atomic<uint8> mCreatedShards[256]{};
 };
 
 } // namespace CR

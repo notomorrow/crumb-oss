@@ -76,7 +76,7 @@ Scheduler::~Scheduler()
 	CancelAll();
 }
 
-TaskID Scheduler::EnqueueTaskExecutor(
+TaskID Scheduler::EnqueueTaskExecutorDeferred(
 	TaskExecutorBase* executor,
 	TaskCompleteNotifier* notifier,
 	Function<void()>* on_signalled,
@@ -116,10 +116,13 @@ TaskID Scheduler::EnqueueTaskExecutor(
 	{
 		ScheduledTask cancelled = task;
 		cancelled.Cancel();
-
-		return id;
 	}
 
+	return id;
+}
+
+void Scheduler::WakeAfterEnqueue()
+{
 	mWakeCounter.fetch_add(1, std::memory_order_seq_cst);
 
 	if (mbOwnerWaiting.load(std::memory_order_seq_cst))
@@ -130,6 +133,22 @@ TaskID Scheduler::EnqueueTaskExecutor(
 	{
 		pool->WakeIdleWorker(this);
 	}
+}
+
+TaskID Scheduler::EnqueueTaskExecutor(
+	TaskExecutorBase* executor,
+	TaskCompleteNotifier* notifier,
+	Function<void()>* on_signalled,
+	bool owns_executor)
+{
+	const TaskID id = EnqueueTaskExecutorDeferred(executor, notifier, on_signalled, owns_executor);
+
+	if (!id.IsValid())
+	{
+		return id;
+	}
+
+	WakeAfterEnqueue();
 
 	if (TaskThreadPool* pool = GetOwnerPool())
 	{

@@ -5,6 +5,7 @@
 
 #include <Crumb/Server/Depot/Depot.hpp>
 
+#include <Core/Containers/HashSet.hpp>
 #include <Core/Format.hpp>
 #include <Crumb/Common/Database/Transaction.hpp>
 #include <Crumb/Common/Depot/DepotPath.hpp>
@@ -372,6 +373,130 @@ DepotResult<> Depot::ForEachFileBetween(
 
 		const String prefix = GetFilterFolderPrefix(filter);
 		const String prefix_end = prefix.IsEmpty() ? String() : GetFolderPrefixEnd(prefix.View());
+
+		constexpr size_t kMaxFastChangedScan = 32'768;
+		constexpr size_t kMaxFastChangedSort = 8'192;
+
+		struct SortedRevision
+		{
+			String FoldedPath;
+			DepotRevision Revision;
+		};
+
+		Array<SortedRevision> fast_sorted;
+		bool fell_back = false;
+
+		{
+			const String changed_sql = BuildFilesChangedQuery();
+			const String earlier_sql = Format(
+				"SELECT {} FROM Files f JOIN Revisions r ON r.File = f.Id WHERE f.Id = ?1 AND r.Change <= ?2 "
+				"ORDER BY r.Change DESC LIMIT 1",
+				kRevisionColumns);
+			ChangeId last_change = low;
+			FileId last_file = {};
+			size_t scanned = 0;
+
+			while (true)
+			{
+				page.Clear();
+				Array<String> page_folded;
+				taken.Clear();
+
+				{
+					DatabasePool::ReaderAccess reader = mPool.AcquireReader();
+					CR_TRY_ASSIGN(Statement statement, reader->Prepare(changed_sql.View()));
+					CR_TRY(statement.BindAll(stream, low, high, last_change, last_file, kListPageSize));
+					CR_TRY(ReadRevisionPage(statement, page, [&](const Statement& row) {
+						last_change = row.GetId<ChangeId>(2);
+						last_file = row.GetId<FileId>(0);
+						const StringView folded = row.GetText(kRevisionFoldedPathColumn);
+						const bool keep = compiled.Takes(folded);
+						taken.PushBack(keep);
+						page_folded.EmplaceBack(keep ? folded : StringView());
+					}));
+
+					scanned += page.Size();
+
+					if (scanned > kMaxFastChangedScan)
+					{
+						fell_back = true;
+						break;
+					}
+
+					if (backwards)
+					{
+						CR_TRY_ASSIGN(Statement earlier, reader->Prepare(earlier_sql.View()));
+
+						for (size_t index = 0; index < page.Size(); ++index)
+						{
+							if (!taken[index])
+							{
+								continue;
+							}
+
+							DepotRevision& revision = page[index];
+							earlier.Reset();
+							CR_TRY(earlier.BindAll(revision.File, to));
+							CR_TRY_ASSIGN(const bool found, earlier.Step());
+
+							if (found)
+							{
+								ReadRevisionRow(earlier, revision);
+							}
+							else
+							{
+								revision.Change = to;
+								revision.Number = 0;
+								revision.Action = EFileAction::Delete;
+								revision.Type = FileType();
+								revision.Content = ContentHash();
+								revision.Size = 0;
+							}
+
+							earlier.Reset();
+						}
+					}
+				}
+
+				for (size_t index = 0; index < page.Size(); ++index)
+				{
+					if (!taken[index])
+					{
+						continue;
+					}
+
+					fast_sorted.PushBack(SortedRevision{std::move(page_folded[index]), std::move(page[index])});
+
+					if (fast_sorted.Size() > kMaxFastChangedSort)
+					{
+						fell_back = true;
+						break;
+					}
+				}
+
+				if (fell_back || page.Size() < kListPageSize)
+				{
+					break;
+				}
+			}
+		}
+
+		if (!fell_back)
+		{
+			std::sort(fast_sorted.begin(), fast_sorted.end(), [](const SortedRevision& left, const SortedRevision& right) {
+				return left.FoldedPath.View() < right.FoldedPath.View();
+			});
+
+			for (const SortedRevision& entry : fast_sorted)
+			{
+				CR_TRY(on_file(entry.Revision));
+			}
+
+			return {};
+		}
+
+		fast_sorted.Clear();
+
 		const String sql = BuildFilesBetweenQuery(!prefix.IsEmpty());
 		String last_folded = prefix;
 
@@ -484,7 +609,10 @@ DepotResult<> Depot::ForEachFileBetween(
 	}
 }
 
-bool MatchesChangeFilter(const DepotChange& record, const DepotChangeFilter* filter)
+bool MatchesChangeFilter(
+	const DepotChange& record,
+	const DepotChangeFilter* filter,
+	StringView folded_description_needle)
 {
 	if (filter == nullptr)
 	{
@@ -511,12 +639,11 @@ bool MatchesChangeFilter(const DepotChange& record, const DepotChangeFilter* fil
 		return false;
 	}
 
-	if (!filter->DescriptionFilter.IsEmpty())
+	if (!folded_description_needle.IsEmpty())
 	{
 		const String haystack = FoldPathCase(record.Description.View());
-		const String needle = FoldPathCase(filter->DescriptionFilter);
 
-		if (!haystack.View().Contains(needle.View()))
+		if (!haystack.View().Contains(folded_description_needle))
 		{
 			return false;
 		}
@@ -536,15 +663,138 @@ DepotResult<Array<DepotChange>> Depot::GetChanges(
 	Array<DepotChange> changes;
 	const bool filtered = filter.pView != nullptr || !filter.Patterns.IsEmpty();
 	const CompiledFileFilter compiled(filter);
+	const String folded_desc_needle =
+		change_filter != nullptr && !change_filter->DescriptionFilter.IsEmpty()
+			? FoldPathCase(change_filter->DescriptionFilter)
+			: String();
 	DatabasePool::ReaderAccess reader = mPool.AcquireReader();
 	CR_TRY_ASSIGN(Transaction snapshot, Transaction::BeginRead(reader.Get()));
 	CR_TRY(ReadStream(reader.Get(), stream));
+	CR_TRY_ASSIGN(Statement count_revs, reader->Prepare("SELECT COUNT(*) FROM Revisions WHERE Change = ?1"));
+
+	if (compiled.IsExactOnly())
+	{
+		const Array<StringView> exact_paths = compiled.GetSortedExactPaths();
+
+		if (exact_paths.IsEmpty())
+		{
+			return changes;
+		}
+
+		if (exact_paths.Size() <= 64)
+		{
+			CR_TRY_ASSIGN(
+				Statement find_file,
+				reader->Prepare("SELECT Id FROM Files WHERE Stream = ?1 AND FoldedPath = ?2"));
+			CR_TRY_ASSIGN(
+				Statement file_changes,
+				reader->Prepare("SELECT Change FROM Revisions WHERE File = ?1 AND (?2 IS NULL OR Change < ?2) "
+				                "ORDER BY Change DESC"));
+
+			HashSet<ChangeId> candidate_set;
+			Array<ChangeId> candidate_ids;
+
+			for (const StringView exact_path : exact_paths)
+			{
+				find_file.Reset();
+				CR_TRY(find_file.BindAll(stream, exact_path));
+				CR_TRY_ASSIGN(const bool has_file, find_file.Step());
+
+				if (!has_file)
+				{
+					find_file.Reset();
+					continue;
+				}
+
+				const FileId file_id = find_file.GetId<FileId>(0);
+				find_file.Reset();
+
+				file_changes.Reset();
+				CR_TRY(file_changes.BindId(1, file_id));
+
+				if (before.HasValue())
+				{
+					CR_TRY(file_changes.BindId(2, *before));
+				}
+				else
+				{
+					CR_TRY(file_changes.BindNull(2));
+				}
+
+				while (true)
+				{
+					CR_TRY_ASSIGN(const bool has_change, file_changes.Step());
+
+					if (!has_change)
+					{
+						break;
+					}
+
+					const ChangeId change_id = file_changes.GetId<ChangeId>(0);
+
+					if (candidate_set.Insert(change_id))
+					{
+						candidate_ids.PushBack(change_id);
+					}
+				}
+
+				file_changes.Reset();
+			}
+
+			std::sort(candidate_ids.begin(), candidate_ids.end(), [](ChangeId left, ChangeId right) {
+				return left > right;
+			});
+
+			CR_TRY_ASSIGN(
+				Statement select_one,
+				reader->Prepare(Format("{}WHERE c.Id = ?1 AND c.Stream = ?2", kChangeSelect).View()));
+
+			for (const ChangeId change_id : candidate_ids)
+			{
+				if (max_changes != kAllRows && changes.Size() >= max_changes)
+				{
+					break;
+				}
+
+				select_one.Reset();
+				CR_TRY(select_one.BindId(1, change_id));
+				CR_TRY(select_one.BindId(2, stream));
+				CR_TRY(select_one.BindInt64(9, 0));
+				CR_TRY_ASSIGN(const bool found, select_one.Step());
+
+				if (!found)
+				{
+					select_one.Reset();
+					continue;
+				}
+
+				DepotChange record = ReadChangeRow(select_one);
+				select_one.Reset();
+
+				if (!MatchesChangeFilter(record, change_filter, folded_desc_needle.View()))
+				{
+					continue;
+				}
+
+				count_revs.Reset();
+				CR_TRY(count_revs.BindId(1, record.Id));
+				CR_TRY(count_revs.Step());
+				record.NumFiles = count_revs.GetUInt64(0);
+				count_revs.Reset();
+
+				changes.PushBack(std::move(record));
+			}
+
+			return changes;
+		}
+	}
+
 	CR_TRY_ASSIGN(
 		Statement select,
 		reader->Prepare(Format("{}WHERE c.Stream = ?1 AND (?2 IS NULL OR c.Id < ?2) ORDER BY c.Id DESC", kChangeSelect)
 		                    .View()));
 	CR_TRY(select.BindId(1, stream));
-	CR_TRY(select.BindInt64(9, 1));
+	CR_TRY(select.BindInt64(9, 0));
 
 	if (before.HasValue())
 	{
@@ -566,7 +816,7 @@ DepotResult<Array<DepotChange>> Depot::GetChanges(
 
 		DepotChange record = ReadChangeRow(select);
 
-		if (!MatchesChangeFilter(record, change_filter))
+		if (!MatchesChangeFilter(record, change_filter, folded_desc_needle.View()))
 		{
 			continue;
 		}
@@ -595,6 +845,12 @@ DepotResult<Array<DepotChange>> Depot::GetChanges(
 
 		if (touches)
 		{
+			count_revs.Reset();
+			CR_TRY(count_revs.BindId(1, record.Id));
+			CR_TRY(count_revs.Step());
+			record.NumFiles = count_revs.GetUInt64(0);
+			count_revs.Reset();
+
 			changes.PushBack(std::move(record));
 		}
 	}
@@ -668,6 +924,32 @@ DepotResult<DepotChange> Depot::DescribeChangeHeader(ChangeId change, bool count
 	}
 
 	return ReadChangeRow(statement);
+}
+
+DepotResult<bool> Depot::ChangeHasMatchingFile(
+	ChangeId change,
+	FunctionRef<bool(StringView path, StringView folded_path)> matches)
+{
+	DatabasePool::ReaderAccess reader = mPool.AcquireReader();
+	CR_TRY_ASSIGN(
+		Statement statement,
+		reader->Prepare("SELECT f.Path, f.FoldedPath FROM Revisions r JOIN Files f ON f.Id = r.File WHERE r.Change = ?1"));
+	CR_TRY(statement.BindId(1, change));
+
+	while (true)
+	{
+		CR_TRY_ASSIGN(const bool has_row, statement.Step());
+
+		if (!has_row)
+		{
+			return false;
+		}
+
+		if (matches(statement.GetText(0), statement.GetText(1)))
+		{
+			return true;
+		}
+	}
 }
 
 DepotResult<DepotChange> Depot::DescribeChange(ChangeId change, DepotRevisionCallback on_file)

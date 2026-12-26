@@ -26,7 +26,7 @@ Result<void> VerifyApplet::Run()
 
 	CR_TRY_ASSIGN(
 		const VerifyWorkspaceResult result,
-		FromClient(VerifyWorkspace(workspace, Span<const String>(paths.Data(), paths.Size()), current.View())));
+		FromClient(VerifyWorkspace(workspace, Span<const String>(paths.Data(), paths.Size()), current.View(), GetTaskSystem())));
 
 	Array<OutputLine> lines;
 	lines.Reserve(result.Issues.Size() + 1);

@@ -93,9 +93,24 @@ public:
 			return;
 		}
 
-		for (ContentChunk& chunk : chunks)
+		const uint32 workers = mpTasks->GetPool(TaskThreadPoolName::Generic).NumThreads();
+		const size_t batch_count = std::min<size_t>(chunks.Size(), std::max<uint32>(workers * 2, 2u));
+		const size_t per_batch = chunks.Size() / batch_count;
+		const size_t remainder = chunks.Size() % batch_count;
+		size_t begin = 0;
+
+		for (size_t batch = 0; batch < batch_count; ++batch)
 		{
-			mChunkBatch.AddTask([window, window_offset, &chunk]() { HashChunk(window, window_offset, chunk); });
+			const size_t end = begin + per_batch + (batch < remainder ? 1 : 0);
+
+			mChunkBatch.AddTask([window, window_offset, chunks, begin, end]() {
+				for (size_t index = begin; index < end; ++index)
+				{
+					HashChunk(window, window_offset, chunks[index]);
+				}
+			});
+
+			begin = end;
 		}
 
 		mpTasks->EnqueueBatch(&mChunkBatch);
@@ -191,6 +206,29 @@ Result<ChunkedContent> ChunkFile(
 		return ChunkBytes({}, settings, on_chunk);
 	}
 
+	if (file_size <= settings.MinSize)
+	{
+		ByteBuffer bytes(static_cast<size_t>(file_size), false);
+		CR_TRY(ReadWindow(file, path, bytes.ToByteView()));
+
+		ContentChunk chunk;
+		chunk.Hash = HashContent(bytes.ToByteView());
+		chunk.Offset = 0;
+		chunk.Size = static_cast<uint32>(file_size);
+
+		if (on_chunk)
+		{
+			CR_TRY(on_chunk(chunk, bytes.ToByteView()));
+		}
+
+		ChunkedContent content;
+		content.Id = chunk.Hash;
+		content.Size = file_size;
+		content.Chunks.PushBack(chunk);
+
+		return content;
+	}
+
 	ChunkedContent content;
 	content.Size = file_size;
 
@@ -208,6 +246,9 @@ Result<ChunkedContent> ChunkFile(
 	Array<ContentChunk> window_chunks;
 	uint64 chunk_start = 0;
 	uint64 scanned = 0;
+	bool has_single_chunk_id = false;
+	ContentHash single_chunk_id;
+	const bool parallel = tasks != nullptr && tasks->IsRunning();
 
 	while (chunk_start < content.Size)
 	{
@@ -219,10 +260,14 @@ Result<ChunkedContent> ChunkFile(
 
 		const ConstByteView window(buffer.Data(), static_cast<size_t>(view_size));
 		WindowHasher hasher(tasks);
-		hasher.HashContent(content_hasher, window.Slice(static_cast<size_t>(scanned - chunk_start)));
+
+		if (parallel)
+		{
+			hasher.HashContent(content_hasher, window.Slice(carried));
+		}
 
 		window_chunks.Clear();
-		size_t position = static_cast<size_t>(scanned - chunk_start);
+		size_t position = carried;
 		size_t window_chunk_start = 0;
 
 		while (position < window.Size())
@@ -245,8 +290,23 @@ Result<ChunkedContent> ChunkFile(
 			window_chunk_start = window.Size();
 		}
 
-		hasher.HashChunks(window, chunk_start, window_chunks);
-		CR_TRY(hasher.Await());
+		if (!parallel && chunk_start == 0 && reaches_end && window_chunks.Size() == 1)
+		{
+			window_chunks[0].Hash = HashContent(window);
+			single_chunk_id = window_chunks[0].Hash;
+			has_single_chunk_id = true;
+		}
+		else
+		{
+			if (!parallel)
+			{
+				content_hasher.Update(window.Slice(carried));
+			}
+
+			hasher.HashChunks(window, chunk_start, window_chunks);
+			CR_TRY(hasher.Await());
+		}
+
 		CR_TRY(DeliverChunks(window, chunk_start, window_chunks, on_chunk));
 
 		for (const ContentChunk& chunk : window_chunks)
@@ -254,12 +314,16 @@ Result<ChunkedContent> ChunkFile(
 			content.Chunks.PushBack(chunk);
 		}
 
-		Memory::Move(buffer.Data(), buffer.Data() + window_chunk_start, window.Size() - window_chunk_start);
+		if (window_chunk_start < window.Size())
+		{
+			Memory::Move(buffer.Data(), buffer.Data() + window_chunk_start, window.Size() - window_chunk_start);
+		}
+
 		scanned = chunk_start + view_size;
 		chunk_start += window_chunk_start;
 	}
 
-	content.Id = content_hasher.Finish();
+	content.Id = has_single_chunk_id ? single_chunk_id : content_hasher.Finish();
 
 	return content;
 }

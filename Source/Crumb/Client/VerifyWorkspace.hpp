@@ -14,6 +14,7 @@
 
 namespace CR {
 
+class TaskSystem;
 class Workspace;
 
 struct VerifyIssue
@@ -32,6 +33,7 @@ struct VerifyWorkspaceResult
 ClientResult<VerifyWorkspaceResult> VerifyWorkspace(
 	Workspace& workspace,
 	Span<const String> paths = {},
-	StringView current_folder = {});
+	StringView current_folder = {},
+	TaskSystem* tasks = nullptr);
 
 } // namespace CR

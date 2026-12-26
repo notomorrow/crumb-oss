@@ -78,10 +78,13 @@ DepotResult<> ParseWritePatterns(const ServerSession& session, Span<const String
 	}
 
 	CR_TRY(ParseRequestPatterns(texts, out_patterns));
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const StringView stream_root = session.GetWorkspace()->StreamRoot.View();
+	const String folded_root = FoldPathCase(stream_root);
 
 	for (const String& text : texts)
 	{
-		CR_TRY(CheckPathAccess(session, session.GetWorkspace()->StreamRoot.View(), text.View(), EPathAccess::Write));
+		CR_TRY(permissions.CheckWithFoldedRoot(stream_root, folded_root.View(), text.View(), EPathAccess::Write));
 	}
 
 	return {};
@@ -99,12 +102,19 @@ DepotResult<> HandleOpenFiles(ServerSession& session, const Frame& request)
 		return CR_MAKE_DEPOT_ERROR(InvalidArgument, "OpenFiles opens for Add, Edit or Delete, not {}. Moves use MoveFiles", open.Action);
 	}
 
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const String folded_root = FoldPathCase(workspace->StreamRoot.View());
+
 	Array<DepotOpenFile> files;
 	files.Reserve(open.Files.Size());
 
 	for (const OpenFileEntry& entry : open.Files)
 	{
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), entry.StreamPath.View(), EPathAccess::Write));
+		CR_TRY(permissions.CheckWithFoldedRoot(
+			workspace->StreamRoot.View(),
+			folded_root.View(),
+			entry.StreamPath.View(),
+			EPathAccess::Write));
 		DepotOpenFile& file = files.EmplaceBack();
 		file.Path = entry.StreamPath;
 		file.HaveChange = entry.BaseChange;
@@ -132,13 +142,24 @@ DepotResult<> HandleMoveFiles(ServerSession& session, const Frame& request)
 	CR_TRY_ASSIGN(const SessionWorkspace* workspace, RequireWorkspace(session));
 	CR_TRY_ASSIGN(const MoveFilesRequest move, DecodeRequest<MoveFilesRequest>(session, request));
 
+	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const String folded_root = FoldPathCase(workspace->StreamRoot.View());
+
 	Array<DepotMoveFile> moves;
 	moves.Reserve(move.Files.Size());
 
 	for (const MoveFileEntry& entry : move.Files)
 	{
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), entry.SourcePath.View(), EPathAccess::Write));
-		CR_TRY(CheckPathAccess(session, workspace->StreamRoot.View(), entry.TargetPath.View(), EPathAccess::Write));
+		CR_TRY(permissions.CheckWithFoldedRoot(
+			workspace->StreamRoot.View(),
+			folded_root.View(),
+			entry.SourcePath.View(),
+			EPathAccess::Write));
+		CR_TRY(permissions.CheckWithFoldedRoot(
+			workspace->StreamRoot.View(),
+			folded_root.View(),
+			entry.TargetPath.View(),
+			EPathAccess::Write));
 		DepotMoveFile& depot_move = moves.EmplaceBack();
 		depot_move.Source = entry.SourcePath;
 		depot_move.Target = entry.TargetPath;
@@ -324,6 +345,8 @@ DepotResult<> HandleListOpened(ServerSession& session, const Frame& request)
 	};
 
 	CR_TRY_ASSIGN(const SessionPermissions permissions, SessionPermissions::Load(session));
+	const bool unrestricted_read = permissions.HasUnrestrictedRead(workspace->StreamRoot.View());
+	const String folded_root = unrestricted_read ? String() : FoldPathCase(workspace->StreamRoot.View());
 
 	if (list.bAllWorkspaces)
 	{
@@ -333,7 +356,8 @@ DepotResult<> HandleListOpened(ServerSession& session, const Frame& request)
 				return {};
 			}
 
-			if (!MatchesAny(patterns, entry.File.Path.View()) || !permissions.MayList(workspace->StreamRoot.View(), entry.File.Path.View()))
+			if (!MatchesAny(patterns, entry.File.Path.View()) ||
+			    (!unrestricted_read && !permissions.MayListWithFoldedRoot(folded_root.View(), entry.File.Path.View())))
 			{
 				return {};
 			}
@@ -351,7 +375,8 @@ DepotResult<> HandleListOpened(ServerSession& session, const Frame& request)
 				return {};
 			}
 
-			if (!MatchesAny(patterns, file.Path.View()) || !permissions.MayList(workspace->StreamRoot.View(), file.Path.View()))
+			if (!MatchesAny(patterns, file.Path.View()) ||
+			    (!unrestricted_read && !permissions.MayListWithFoldedRoot(folded_root.View(), file.Path.View())))
 			{
 				return {};
 			}

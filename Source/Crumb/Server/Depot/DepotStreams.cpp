@@ -198,6 +198,67 @@ DepotResult<DepotCreatedStream> Depot::CreateStream(
 		return CR_MAKE_DEPOT_ERROR(InvalidArgument, "Parent stream {} is closed", parent.Root);
 	}
 
+	struct SourceEntry
+	{
+		DepotRevision Revision;
+		String FoldedPath;
+	};
+
+	Array<SourceEntry> source_files;
+	const bool fixed_change = at_change.HasValue() && *at_change != kNewestChange;
+
+	if (fixed_change)
+	{
+		DatabasePool::ReaderAccess reader = mPool.AcquireReader();
+		CR_TRY_ASSIGN(Transaction snapshot, Transaction::BeginRead(reader.Get()));
+		CR_TRY_ASSIGN(Statement next_stmt, reader->Prepare("SELECT NextChange FROM Server WHERE Key = 1"));
+		CR_TRY_ASSIGN(const bool found, next_stmt.Step());
+
+		if (!found)
+		{
+			return CR_MAKE_DEPOT_ERROR(Internal, "The database has no change counter");
+		}
+
+		const ChangeId latest = ChangeId(static_cast<uint64>(next_stmt.GetInt64(0)) - 1);
+
+		if (*at_change > latest)
+		{
+			return CR_MAKE_DEPOT_ERROR(NotFound, "There is no change {}, the newest being {}", *at_change, latest);
+		}
+
+		const String sql = BuildFilesAtQuery(false, false);
+		CR_TRY_ASSIGN(Statement list, reader->Prepare(sql.View()));
+		String last_folded;
+
+		while (true)
+		{
+			list.Reset();
+			CR_TRY(list.BindAll(parent.Id, *at_change, last_folded.View(), kListPageSize));
+			size_t page_count = 0;
+
+			while (true)
+			{
+				CR_TRY_ASSIGN(const bool has_row, list.Step());
+
+				if (!has_row)
+				{
+					break;
+				}
+
+				SourceEntry& entry = source_files.EmplaceBack();
+				ReadRevisionRow(list, entry.Revision);
+				entry.FoldedPath = list.GetText(kRevisionFoldedPathColumn);
+				last_folded = entry.FoldedPath;
+				++page_count;
+			}
+
+			if (page_count < kListPageSize)
+			{
+				break;
+			}
+		}
+	}
+
 	const uint64 now = Depot::NowSeconds();
 	DatabasePool::WriterAccess writer = mPool.AcquireWriter();
 	Database& database = writer.Get();
@@ -243,22 +304,22 @@ DepotResult<DepotCreatedStream> Depot::CreateStream(
 		latest = ChangeId(static_cast<uint64>(next_stmt.GetInt64(0)) - 1);
 	}
 
-	const ChangeId source_change = at_change.HasValue() && *at_change != kNewestChange ? *at_change : latest;
+	const ChangeId source_change = fixed_change ? *at_change : latest;
 
 	if (source_change > latest)
 	{
 		return CR_MAKE_DEPOT_ERROR(NotFound, "There is no change {}, the newest being {}", source_change, latest);
 	}
 
-	Array<DepotRevision> source_files;
-
+	if (!fixed_change)
 	{
 		const String sql = BuildFilesAtQuery(false, false);
+		CR_TRY_ASSIGN(Statement list, database.Prepare(sql.View()));
 		String last_folded;
 
 		while (true)
 		{
-			CR_TRY_ASSIGN(Statement list, database.Prepare(sql.View()));
+			list.Reset();
 			CR_TRY(list.BindAll(parent.Id, source_change, last_folded.View(), kListPageSize));
 			size_t page_count = 0;
 
@@ -271,8 +332,10 @@ DepotResult<DepotCreatedStream> Depot::CreateStream(
 					break;
 				}
 
-				ReadRevisionRow(list, source_files.EmplaceBack());
-				last_folded = list.GetText(kRevisionFoldedPathColumn);
+				SourceEntry& entry = source_files.EmplaceBack();
+				ReadRevisionRow(list, entry.Revision);
+				entry.FoldedPath = list.GetText(kRevisionFoldedPathColumn);
+				last_folded = entry.FoldedPath;
 				++page_count;
 			}
 
@@ -339,14 +402,14 @@ DepotResult<DepotCreatedStream> Depot::CreateStream(
 		database.Prepare("INSERT INTO Integrations (TargetFile, TargetChange, SourceFile, SourceFirstChange, "
 		                 "SourceLastChange, How) VALUES (?1, ?2, ?3, 1, ?4, 0)"));
 
-	for (const DepotRevision& source : source_files)
+	for (const SourceEntry& entry : source_files)
 	{
-		const String folded_path = FoldPathCase(source.Path.View());
+		const DepotRevision& source = entry.Revision;
 		insert_file.Reset();
 		CR_TRY(insert_file.BindAll(
 			stream_id,
 			source.Path.View(),
-			folded_path.View(),
+			entry.FoldedPath.View(),
 			branch_change,
 			static_cast<int64>(EFileAction::Branch)));
 		CR_TRY(insert_file.Run());

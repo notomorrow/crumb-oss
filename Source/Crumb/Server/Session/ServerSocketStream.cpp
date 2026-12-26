@@ -17,6 +17,7 @@ ServerSocketStream::ServerSocketStream(NetSocketTCP socket, const std::atomic<bo
 	: mSocket(std::move(socket)), mStopping(stopping)
 {
 	(void)mSocket.SetSendTimeout(kStalledWriteMilliseconds);
+	(void)mSocket.SetReceiveTimeout(kPollMilliseconds);
 }
 
 Result<> ServerSocketStream::ReadExact(ByteView out_bytes)
@@ -34,29 +35,37 @@ Result<> ServerSocketStream::ReadExact(ByteView out_bytes)
 			return CR_MAKE_ERROR("The server is stopping");
 		}
 
-		const uint64 now = NowMilliseconds();
+		Result<Optional<size_t>> count =
+			mSocket.ReceiveOrTimeout(ByteView(out_bytes.Data() + received, out_bytes.Size() - received));
 
-		if (now - started >= kMaxReadMilliseconds)
+		if (!count.has_value())
 		{
 			mbBroken = true;
 
-			return CR_MAKE_ERROR(
-				"The connection took more than {} seconds to send one frame",
-				kMaxReadMilliseconds / 1000);
+			return count.error();
 		}
 
-		Result<bool> readable = mSocket.WaitReadable(kPollMilliseconds);
-
-		if (!readable.has_value())
+		if (!count->HasValue())
 		{
-			mbBroken = true;
+			if (mStopping.load(std::memory_order_acquire))
+			{
+				mbBroken = true;
 
-			return readable.error();
-		}
+				return CR_MAKE_ERROR("The server is stopping");
+			}
 
-		if (!*readable)
-		{
-			if (NowMilliseconds() - last_progress >= kStalledReadMilliseconds)
+			const uint64 now = NowMilliseconds();
+
+			if (now - started >= kMaxReadMilliseconds)
+			{
+				mbBroken = true;
+
+				return CR_MAKE_ERROR(
+					"The connection took more than {} seconds to send one frame",
+					kMaxReadMilliseconds / 1000);
+			}
+
+			if (now - last_progress >= kStalledReadMilliseconds)
 			{
 				mbBroken = true;
 
@@ -68,24 +77,29 @@ Result<> ServerSocketStream::ReadExact(ByteView out_bytes)
 			continue;
 		}
 
-		Result<size_t> count = mSocket.Receive(ByteView(out_bytes.Data() + received, out_bytes.Size() - received));
-
-		if (!count.has_value())
-		{
-			mbBroken = true;
-
-			return count.error();
-		}
-
-		if (*count == 0)
+		if (**count == 0)
 		{
 			mbBroken = true;
 
 			return CR_MAKE_ERROR("The connection closed after {} of the {} bytes expected", received, out_bytes.Size());
 		}
 
-		received += *count;
-		last_progress = NowMilliseconds();
+		received += **count;
+
+		if (received < out_bytes.Size())
+		{
+			const uint64 now = NowMilliseconds();
+			last_progress = now;
+
+			if (now - started >= kMaxReadMilliseconds)
+			{
+				mbBroken = true;
+
+				return CR_MAKE_ERROR(
+					"The connection took more than {} seconds to send one frame",
+					kMaxReadMilliseconds / 1000);
+			}
+		}
 	}
 
 	return {};

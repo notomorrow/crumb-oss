@@ -56,21 +56,24 @@ Result<void> VerifyApplet::Run()
 
 	CR_TRY_ASSIGN(
 		const VerifyStats stats,
-		VerifyServerRoot(gArgVerifyRoot.Get().View(), [&](const VerifyIssue& issue) {
-			if (json)
-			{
-				JSONObject obj;
-				obj.Set("state", IssueKindName(issue.Kind));
-				obj.Set("path", issue.Target);
-				obj.Set("detail", issue.Detail);
-				output.Append(WriteJSON(JSONValue(std::move(obj)), false).View());
-				output.Append('\n');
-			}
-			else
-			{
-				output.Append(Format("{} {} {}\n", IssueKindName(issue.Kind), issue.Target, issue.Detail).View());
-			}
-		}));
+		VerifyServerRoot(
+			gArgVerifyRoot.Get().View(),
+			[&](const VerifyIssue& issue) {
+				if (json)
+				{
+					JSONObject obj;
+					obj.Set("state", IssueKindName(issue.Kind));
+					obj.Set("path", issue.Target);
+					obj.Set("detail", issue.Detail);
+					output.Append(WriteJSON(JSONValue(std::move(obj)), false).View());
+					output.Append('\n');
+				}
+				else
+				{
+					output.Append(Format("{} {} {}\n", IssueKindName(issue.Kind), issue.Target, issue.Detail).View());
+				}
+			},
+			GetTaskSystem()));
 
 	if (json)
 	{

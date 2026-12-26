@@ -15,6 +15,7 @@
 
 namespace CR {
 
+class ByteWriter;
 class FrameStream;
 
 CR_DECLARE_FLAGS_TYPED(EFrameFlags, uint16, None = 0x0, More = 0x1, Error = 0x2);
@@ -50,6 +51,13 @@ Result<> WriteFrame(
 	EFrameFlags flags,
 	uint64 request_id,
 	ConstByteView payload);
+
+Result<> WriteFramedWriter(
+	FrameStream& stream,
+	EMessageType type,
+	EFrameFlags flags,
+	uint64 request_id,
+	ByteWriter& writer);
 
 Result<Frame> ReadFrame(FrameStream& stream, uint32 max_payload = kMaxFramePayload);
 

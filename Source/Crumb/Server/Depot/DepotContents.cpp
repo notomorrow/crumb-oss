@@ -67,49 +67,91 @@ DepotResult<> Depot::SetContentVerified(const ContentHash& id, bool matches)
 
 DepotResult<> Depot::SetVerifiedContent(const ChunkedContent& content, bool matches)
 {
-	if (!matches)
+	const DepotVerifiedContent single{&content, matches};
+
+	return SetVerifiedContents(Span<const DepotVerifiedContent>(&single, 1));
+}
+
+DepotResult<> Depot::SetVerifiedContents(Span<const DepotVerifiedContent> updates)
+{
+	if (updates.IsEmpty())
 	{
-		return SetContentVerified(content.Id, false);
+		return {};
 	}
 
-	CR_TRY(ValidateChunkedContent(content));
+	for (const DepotVerifiedContent& item : updates)
+	{
+		if (item.bMatches)
+		{
+			CR_TRY(ValidateChunkedContent(*item.pContent));
+		}
+	}
 
 	DatabasePool::WriterAccess writer = mPool.AcquireWriter();
 	CR_TRY_ASSIGN(Transaction transaction, Transaction::Begin(writer.Get()));
 	CR_TRY_ASSIGN(Statement find, writer->Prepare("SELECT Size, Verified FROM Contents WHERE Id = ?1"));
-	CR_TRY(find.BindBlob(1, HashBlob(content.Id)));
-	CR_TRY_ASSIGN(const bool exists, find.Step());
-	const bool already_verified = exists && find.GetInt64(1) != 0;
-	find.Reset();
+	CR_TRY_ASSIGN(Statement delete_chunks, writer->Prepare("DELETE FROM ContentChunks WHERE Content = ?1"));
+	CR_TRY_ASSIGN(
+		Statement delete_unverified_chunks,
+		writer->Prepare("DELETE FROM ContentChunks WHERE Content = ?1 "
+		                "AND EXISTS (SELECT 1 FROM Contents WHERE Id = ?1 AND Verified = 0)"));
+	CR_TRY_ASSIGN(Statement delete_unverified, writer->Prepare("DELETE FROM Contents WHERE Id = ?1 AND Verified = 0"));
+	CR_TRY_ASSIGN(
+		Statement update,
+		writer->Prepare("UPDATE Contents SET Size = ?2, NumChunks = ?3, Verified = 1 WHERE Id = ?1 AND Verified = 0"));
+	CR_TRY_ASSIGN(
+		Statement insert,
+		writer->Prepare("INSERT INTO Contents (Id, Size, NumChunks, Verified) VALUES (?1, ?2, ?3, 1)"));
+	CR_TRY_ASSIGN(
+		Statement insert_chunk,
+		writer->Prepare("INSERT INTO ContentChunks (Content, Idx, Chunk, Offset, Size) VALUES (?1, ?2, ?3, ?4, ?5)"));
 
-	if (!already_verified)
+	for (const DepotVerifiedContent& item : updates)
 	{
+		const ChunkedContent& content = *item.pContent;
+
+		if (!item.bMatches)
+		{
+			delete_unverified_chunks.Reset();
+			CR_TRY(delete_unverified_chunks.BindBlob(1, HashBlob(content.Id)));
+			CR_TRY(delete_unverified_chunks.Run());
+
+			delete_unverified.Reset();
+			CR_TRY(delete_unverified.BindBlob(1, HashBlob(content.Id)));
+			CR_TRY(delete_unverified.Run());
+			continue;
+		}
+
+		find.Reset();
+		CR_TRY(find.BindBlob(1, HashBlob(content.Id)));
+		CR_TRY_ASSIGN(const bool exists, find.Step());
+		const bool already_verified = exists && find.GetInt64(1) != 0;
+		find.Reset();
+
+		if (already_verified)
+		{
+			continue;
+		}
+
 		if (exists)
 		{
-			CR_TRY_ASSIGN(Statement delete_chunks, writer->Prepare("DELETE FROM ContentChunks WHERE Content = ?1"));
+			delete_chunks.Reset();
 			CR_TRY(delete_chunks.BindBlob(1, HashBlob(content.Id)));
 			CR_TRY(delete_chunks.Run());
-			CR_TRY_ASSIGN(
-				Statement update,
-				writer->Prepare("UPDATE Contents SET Size = ?2, NumChunks = ?3, Verified = 1 WHERE Id = ?1 AND Verified = 0"));
+
+			update.Reset();
 			CR_TRY(update.BindAll(HashBlob(content.Id), content.Size, static_cast<uint64>(content.Chunks.Size())));
 			CR_TRY(update.Run());
 		}
 		else
 		{
-			CR_TRY_ASSIGN(
-				Statement insert,
-				writer->Prepare("INSERT INTO Contents (Id, Size, NumChunks, Verified) VALUES (?1, ?2, ?3, 1)"));
+			insert.Reset();
 			CR_TRY(insert.BindAll(HashBlob(content.Id), content.Size, static_cast<uint64>(content.Chunks.Size())));
 			CR_TRY(insert.Run());
 		}
 
 		if (content.Chunks.Size() > 1)
 		{
-			CR_TRY_ASSIGN(
-				Statement insert_chunk,
-				writer->Prepare("INSERT INTO ContentChunks (Content, Idx, Chunk, Offset, Size) VALUES (?1, ?2, ?3, ?4, ?5)"));
-
 			for (size_t index = 0; index < content.Chunks.Size(); ++index)
 			{
 				const ContentChunk& chunk = content.Chunks[index];

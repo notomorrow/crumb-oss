@@ -31,6 +31,11 @@ public:
 
 	StringView GetLine(size_t index) const;
 
+	StringView GetRange(size_t start, size_t end) const
+	{
+		return mText.Substring(mStarts[start], mStarts[end] - mStarts[start]);
+	}
+
 	StringView GetContent(size_t index) const;
 
 	bool HasNewline(size_t index) const;

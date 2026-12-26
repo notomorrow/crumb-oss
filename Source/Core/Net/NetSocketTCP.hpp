@@ -10,6 +10,7 @@
 #include <Core/Net/NetAddress.hpp>
 #include <Core/Result.hpp>
 #include <Core/Types.hpp>
+#include <Core/Utilities/Optional.hpp>
 
 namespace CR {
 
@@ -35,6 +36,8 @@ public:
 	Result<> ConnectToHost(StringView host, uint16 port);
 
 	Result<size_t> Receive(ByteView out_bytes);
+
+	Result<Optional<size_t>> ReceiveOrTimeout(ByteView out_bytes);
 
 	Result<> SendAll(ConstByteView bytes);
 	Result<> SetSendTimeout(uint32 timeout_ms);

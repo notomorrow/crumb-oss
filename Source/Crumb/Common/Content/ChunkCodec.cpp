@@ -14,9 +14,9 @@ namespace CR {
 
 namespace {
 
-bool SavesEnough(size_t size, size_t compressed_size)
+size_t MaxSavedSize(size_t size)
 {
-	return static_cast<uint64>(compressed_size) * 20 <= static_cast<uint64>(size) * 19;
+	return static_cast<size_t>((static_cast<uint64>(size) * 19) / 20);
 }
 
 Result<> CheckRawSize(ConstByteView encoded, uint32 size)
@@ -101,12 +101,14 @@ Result<EncodedChunk> EncodeChunk(ConstByteView bytes)
 
 	if (bytes.Size() != 0)
 	{
-		CR_TRY_ASSIGN(ByteBuffer compressed, CompressZstd(bytes, kChunkZstdLevel));
+		CR_TRY_ASSIGN(
+			Optional<ByteBuffer> compressed,
+			TryCompressZstd(bytes, kChunkZstdLevel, MaxSavedSize(bytes.Size())));
 
-		if (SavesEnough(bytes.Size(), compressed.Size()))
+		if (compressed.HasValue())
 		{
 			encoded.Codec = EChunkCodec::Zstd;
-			encoded.Bytes = std::move(compressed);
+			encoded.Bytes = std::move(*compressed);
 
 			return encoded;
 		}
@@ -123,6 +125,11 @@ Result<ByteBuffer> DecodeChunk(EChunkCodec codec, ConstByteView encoded, uint32 
 	CR_TRY(CheckHash(decoded.ToByteView(), hash));
 
 	return decoded;
+}
+
+Result<ByteBuffer> DecodeChunkUnchecked(EChunkCodec codec, ConstByteView encoded, uint32 size)
+{
+	return DecodeBytes(codec, encoded, size);
 }
 
 Result<> VerifyChunk(EChunkCodec codec, ConstByteView encoded, uint32 size, const ContentHash& hash)

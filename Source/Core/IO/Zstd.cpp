@@ -13,9 +13,12 @@ namespace CR {
 
 namespace {
 
+constexpr size_t kMaxRetainedScratchSize = 5 * kMiB;
+
 struct ThreadZstdCCtx
 {
 	ZSTD_CCtx* pContext = nullptr;
+	ByteBuffer Scratch;
 
 	~ThreadZstdCCtx()
 	{
@@ -33,6 +36,26 @@ struct ThreadZstdCCtx
 		}
 
 		return pContext;
+	}
+
+	ByteView AcquireScratch(size_t bound)
+	{
+		if (Scratch.GetCapacity() < bound)
+		{
+			Scratch.SetCapacity(bound);
+		}
+
+		Scratch.SetSize(bound, false);
+
+		return Scratch.ToByteView();
+	}
+
+	void TrimScratch()
+	{
+		if (Scratch.GetCapacity() > kMaxRetainedScratchSize)
+		{
+			Scratch.Clear();
+		}
 	}
 };
 
@@ -83,18 +106,49 @@ Result<uint64> GetZstdFrameContentSize(ConstByteView compressed)
 
 Result<ByteBuffer> CompressZstd(ConstByteView bytes, int32 level)
 {
-	ByteBuffer compressed(ZSTD_compressBound(bytes.Size()), false);
+	const size_t bound = ZSTD_compressBound(bytes.Size());
+	const ByteView scratch = tZstdCCtx.AcquireScratch(bound);
 	const size_t size =
-		ZSTD_compressCCtx(tZstdCCtx.Get(), compressed.Data(), compressed.Size(), bytes.Data(), bytes.Size(), level);
+		ZSTD_compressCCtx(tZstdCCtx.Get(), scratch.Data(), scratch.Size(), bytes.Data(), bytes.Size(), level);
 
 	if (ZSTD_isError(size))
 	{
+		tZstdCCtx.TrimScratch();
+
 		return CR_MAKE_ERROR("zstd can't compress {} bytes: {}", bytes.Size(), StringView(ZSTD_getErrorName(size)));
 	}
 
-	compressed.SetSize(size, false);
+	ByteBuffer compressed(size, scratch.Data());
+	tZstdCCtx.TrimScratch();
 
 	return compressed;
+}
+
+Result<Optional<ByteBuffer>> TryCompressZstd(ConstByteView bytes, int32 level, size_t max_output_size)
+{
+	const size_t bound = ZSTD_compressBound(bytes.Size());
+	const ByteView scratch = tZstdCCtx.AcquireScratch(bound);
+	const size_t size =
+		ZSTD_compressCCtx(tZstdCCtx.Get(), scratch.Data(), scratch.Size(), bytes.Data(), bytes.Size(), level);
+
+	if (ZSTD_isError(size))
+	{
+		tZstdCCtx.TrimScratch();
+
+		return CR_MAKE_ERROR("zstd can't compress {} bytes: {}", bytes.Size(), StringView(ZSTD_getErrorName(size)));
+	}
+
+	if (size > max_output_size)
+	{
+		tZstdCCtx.TrimScratch();
+
+		return Optional<ByteBuffer>();
+	}
+
+	ByteBuffer compressed(size, scratch.Data());
+	tZstdCCtx.TrimScratch();
+
+	return Optional<ByteBuffer>(std::move(compressed));
 }
 
 Result<size_t> DecompressZstd(ConstByteView compressed, ByteView out_bytes)

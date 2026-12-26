@@ -31,9 +31,10 @@ Result<> SendError(
 	}
 
 	ByteWriter writer;
+	writer.Skip(kFrameHeaderSize);
 	error.Write(writer);
 
-	return WriteFrame(stream, request_type, EFrameFlags::Error, request_id, writer.View());
+	return WriteFramedWriter(stream, request_type, EFrameFlags::Error, request_id, writer);
 }
 
 Result<Frame, RemoteError> ReceiveResponseFrame(FrameStream& stream, uint64 request_id, EMessageType expected_type)

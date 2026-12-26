@@ -94,29 +94,53 @@ Array<MoveCandidateHash> ListMoveCandidateHashes(const WorkspaceScan& scan)
 void PairMovedFiles(WorkspaceScan& scan, Span<const MoveCandidateHash> hashes)
 {
 	Array<WorkspaceFileStatus>& files = scan.Files;
-	HashMap<size_t, Array<size_t>> hashes_by_file;
+
+	struct UntrackedHashEntry
+	{
+		size_t FileIndex = 0;
+		FileType Type;
+		String FoldedName;
+	};
+
+	HashMap<ContentHash, Array<UntrackedHashEntry>> untracked_by_hash;
+	Array<String> folded_names;
+	folded_names.Resize(files.Size());
 
 	for (size_t index = 0; index < hashes.Size(); ++index)
 	{
-		if (hashes[index].bHashed && hashes[index].FileIndex < files.Size())
+		const MoveCandidateHash& hash = hashes[index];
+
+		if (!hash.bHashed || hash.FileIndex >= files.Size() || !CanMoveTo(files[hash.FileIndex]))
 		{
-			hashes_by_file[hashes[index].FileIndex].PushBack(index);
+			continue;
+		}
+
+		if (folded_names[hash.FileIndex].IsEmpty())
+		{
+			folded_names[hash.FileIndex] = FoldedFileName(files[hash.FileIndex].StreamPath.View());
+		}
+
+		Array<UntrackedHashEntry>& bucket = untracked_by_hash[hash.Id];
+		bool duplicate = false;
+
+		for (const UntrackedHashEntry& existing : bucket)
+		{
+			if (existing.FileIndex == hash.FileIndex && existing.Type == hash.Type)
+			{
+				duplicate = true;
+				break;
+			}
+		}
+
+		if (!duplicate)
+		{
+			bucket.PushBack(UntrackedHashEntry{hash.FileIndex, hash.Type, folded_names[hash.FileIndex]});
 		}
 	}
 
-	if (hashes_by_file.IsEmpty())
+	if (untracked_by_hash.IsEmpty())
 	{
 		return;
-	}
-
-	HashMap<uint64, Array<size_t>> untracked_by_size;
-
-	for (size_t index = 0; index < files.Size(); ++index)
-	{
-		if (CanMoveTo(files[index]) && hashes_by_file.Find(index) != hashes_by_file.end())
-		{
-			untracked_by_size[files[index].Size].PushBack(index);
-		}
 	}
 
 	Array<MoveCandidate> candidates;
@@ -134,42 +158,31 @@ void PairMovedFiles(WorkspaceScan& scan, Span<const MoveCandidateHash> hashes)
 			continue;
 		}
 
-		const auto same_size = untracked_by_size.Find(from.Have->Size);
+		const auto bucket = untracked_by_hash.Find(from.Have->ContentId);
 
-		if (same_size == untracked_by_size.end())
+		if (bucket == untracked_by_hash.end())
 		{
 			continue;
 		}
 
 		const String from_name = FoldedFileName(from.StreamPath.View());
 
-		for (const size_t untracked : same_size->Value)
+		for (const UntrackedHashEntry& entry : bucket->Value)
 		{
-			bool same_content = false;
-
-			for (const size_t hash : hashes_by_file.Find(untracked)->Value)
-			{
-				if (hashes[hash].Type == from.Have->Type && hashes[hash].Id == from.Have->ContentId)
-				{
-					same_content = true;
-					break;
-				}
-			}
-
-			if (!same_content)
+			if (entry.Type != from.Have->Type || files[entry.FileIndex].Size != from.Have->Size)
 			{
 				continue;
 			}
 
-			const bool same_name = FoldedFileName(files[untracked].StreamPath.View()) == from_name;
-			candidates.PushBack(MoveCandidate{missing, untracked, same_name});
+			const bool same_name = entry.FoldedName == from_name;
+			candidates.PushBack(MoveCandidate{missing, entry.FileIndex, same_name});
 			++counts[missing];
-			++counts[untracked];
+			++counts[entry.FileIndex];
 
 			if (same_name)
 			{
 				++same_name_counts[missing];
-				++same_name_counts[untracked];
+				++same_name_counts[entry.FileIndex];
 			}
 		}
 	}

@@ -13,17 +13,32 @@
 #include <Crumb/Common/Content/ChunkerSettings.hpp>
 #include <Crumb/Common/Protocol/FrameStream.hpp>
 
+#include <bit>
 #include <utility>
 
 namespace CR {
 
 namespace {
 
+constexpr size_t kStackCoalescedPayloadSize = 4 * kKiB;
 constexpr size_t kCoalescedPayloadSize = 64 * kKiB;
 
 static_assert(
 	ChunkerSettings::kMaxChunkSizeLimit + kMiB <= kMaxFramePayload,
 	"A chunk at its largest must fit one frame with room for the rest of its message");
+
+template <typename T>
+CR_FORCEINLINE T ToLittleEndian(T value)
+{
+	if constexpr (std::endian::native == std::endian::big && sizeof(T) > 1)
+	{
+		return std::byteswap(value);
+	}
+	else
+	{
+		return value;
+	}
+}
 
 Result<> CheckFlags(EFrameFlags flags)
 {
@@ -41,13 +56,15 @@ Result<> CheckFlags(EFrameFlags flags)
 
 void EncodeFrameHeader(const FrameHeader& header, std::byte (&out_bytes)[kFrameHeaderSize])
 {
-	ByteWriter writer;
-	writer.Write(header.Size);
-	writer.Write(header.Type);
-	writer.Write(header.Flags);
-	writer.Write(header.RequestId);
-	CR_ASSERT(writer.Size() == kFrameHeaderSize, "A frame header came out the wrong size");
-	Memory::Copy(out_bytes, writer.View().Data(), kFrameHeaderSize);
+	const uint32 size = ToLittleEndian(header.Size);
+	const uint16 type = ToLittleEndian(std::to_underlying(header.Type));
+	const uint16 flags = ToLittleEndian(std::to_underlying(header.Flags));
+	const uint64 request_id = ToLittleEndian(header.RequestId);
+
+	Memory::Copy<void>(out_bytes, &size, sizeof(size));
+	Memory::Copy<void>(out_bytes + 4, &type, sizeof(type));
+	Memory::Copy<void>(out_bytes + 6, &flags, sizeof(flags));
+	Memory::Copy<void>(out_bytes + 8, &request_id, sizeof(request_id));
 }
 
 Result<FrameHeader> DecodeFrameHeader(ConstByteView bytes)
@@ -100,6 +117,19 @@ Result<> WriteFrame(
 	std::byte header_bytes[kFrameHeaderSize];
 	EncodeFrameHeader(header, header_bytes);
 
+	if (payload.Size() <= kStackCoalescedPayloadSize)
+	{
+		std::byte coalesced[kFrameHeaderSize + kStackCoalescedPayloadSize];
+		Memory::Copy(coalesced, header_bytes, kFrameHeaderSize);
+
+		if (!payload.IsEmpty())
+		{
+			Memory::Copy(coalesced + kFrameHeaderSize, payload.Data(), payload.Size());
+		}
+
+		return stream.WriteAll(ConstByteView(coalesced, kFrameHeaderSize + payload.Size()));
+	}
+
 	if (payload.Size() <= kCoalescedPayloadSize)
 	{
 		ByteBuffer whole(kFrameHeaderSize + payload.Size(), false);
@@ -112,6 +142,40 @@ Result<> WriteFrame(
 	CR_TRY(stream.WriteAll(ConstByteView(header_bytes, kFrameHeaderSize)));
 
 	return stream.WriteAll(payload);
+}
+
+Result<> WriteFramedWriter(
+	FrameStream& stream,
+	EMessageType type,
+	EFrameFlags flags,
+	uint64 request_id,
+	ByteWriter& writer)
+{
+	CR_ASSERT(writer.Size() >= kFrameHeaderSize, "WriteFramedWriter called without reserved header space");
+	const size_t payload_size = writer.Size() - kFrameHeaderSize;
+
+	if (payload_size > kMaxFramePayload)
+	{
+		return CR_MAKE_ERROR(
+			"A {} message is {} bytes, more than the {} a frame may hold",
+			type,
+			payload_size,
+			kMaxFramePayload);
+	}
+
+	CR_TRY(CheckFlags(flags));
+
+	FrameHeader header;
+	header.Size = static_cast<uint32>(payload_size);
+	header.Type = type;
+	header.Flags = flags;
+	header.RequestId = request_id;
+
+	std::byte header_bytes[kFrameHeaderSize];
+	EncodeFrameHeader(header, header_bytes);
+	writer.WriteAt(0, header_bytes, kFrameHeaderSize);
+
+	return stream.WriteAll(writer.View());
 }
 
 Result<Frame> ReadFrame(FrameStream& stream, uint32 max_payload)

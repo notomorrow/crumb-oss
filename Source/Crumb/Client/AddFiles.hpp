@@ -18,6 +18,7 @@
 namespace CR {
 
 class Connection;
+class TaskSystem;
 class Workspace;
 
 struct AddFilesOptions
@@ -26,6 +27,7 @@ struct AddFilesOptions
 	StringView CurrentFolder;
 	Optional<FileType> Type;
 	PendingChangeId Change = kDefaultPendingChange;
+	TaskSystem* pTasks = nullptr;
 };
 
 struct AddedFile

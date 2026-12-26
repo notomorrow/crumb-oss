@@ -111,4 +111,21 @@ Result<LooseChunkContents> ReadLooseChunkFile(StringView path, uint32 max_encode
 	return contents;
 }
 
+Result<Optional<LooseChunkContents>> TryReadLooseChunkFile(StringView path, uint32 max_encoded_size)
+{
+	Result<LooseChunkContents> read = ReadLooseChunkFile(path, max_encoded_size);
+
+	if (read.has_value())
+	{
+		return Optional<LooseChunkContents>(std::move(*read));
+	}
+
+	if (!FileExists(path))
+	{
+		return Optional<LooseChunkContents>();
+	}
+
+	return std::unexpected(std::move(read).error());
+}
+
 } // namespace CR

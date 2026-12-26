@@ -20,6 +20,7 @@ namespace CR {
 
 class ChunkCache;
 class Connection;
+class TaskSystem;
 class Workspace;
 
 enum class EResolveMode : uint8
@@ -52,6 +53,7 @@ struct ResolveOptions
 	EResolveMode Mode = EResolveMode::Auto;
 	StringView MergeTool;
 	ChunkCache* pCache = nullptr;
+	TaskSystem* pTasks = nullptr;
 };
 
 enum class EResolveOutcome : uint8
